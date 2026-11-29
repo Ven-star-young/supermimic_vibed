@@ -396,13 +396,14 @@ class SuperMimicRunner:
                     diagnostic = loss.new_ones(())
                 if update_actor:
                     loss.backward()
-                    finite = distributed.average_gradients(self.opt_pi)
-                    gradnorm = nn.utils.clip_grad_norm_(self.policy_parameters, 1.0) if finite else loss.new_tensor(float('nan'))
-                    if finite:
-                        nn.utils.clip_grad_value_(self.policy_parameters, 0.1)
-                    if finite and torch.isfinite(gradnorm):
-                        self.opt_pi.step()
-                        actor_updated = loss.new_ones(())
+                    if not distributed.average_gradients(self.opt_pi):
+                        raise FloatingPointError("Nonfinite actor gradients on at least one rank")
+                    gradnorm = nn.utils.clip_grad_norm_(self.policy_parameters, 1.0)
+                    if not torch.isfinite(gradnorm):
+                        raise FloatingPointError("Nonfinite actor gradient norm after reduction")
+                    nn.utils.clip_grad_value_(self.policy_parameters, 0.1)
+                    self.opt_pi.step()
+                    actor_updated = loss.new_ones(())
         finally:
             self.wm.requires_grad_(True)
             self.critic.requires_grad_(True)

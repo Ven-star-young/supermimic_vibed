@@ -46,7 +46,12 @@ Geometry derives from actual sole spheres and collision surfaces. Support uses t
 outer boundary of the union of all three platforms; internal seams are not cliffs,
 and toe mesh overhang is allowed. Planned stance and back schedules are resampled
 on the same 50Hz clock as the robot, never treated as measured force. Tensor rewards
-and hard/soft failures share the same geometry in real and imagined rollouts.
+and hard/soft failures share the same geometry in real and imagined rollouts. For
+the Ledge Actor BPTT path, privileged scene geometry remains visible in observations
+and numeric reward/termination/Critic values, but its sampled collision-distance
+terms are detached before Actor backpropagation. This avoids a CUDA Inductor NaN at
+zero/inside signed-distance branches while preserving tracking gradients and hard
+physical boundaries.
 Additional stability terms are nonpositive costs, preserving the tracking return
 ceiling. Exact reference resets avoid injecting initial wall/edge violations; RSI,
 observation noise and the existing robot physical randomization remain available.

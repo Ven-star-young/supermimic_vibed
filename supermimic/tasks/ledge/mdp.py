@@ -86,8 +86,12 @@ class LedgeMDP(MDP):
         return super().critic_feature_dim + 12 + 8
 
     def obs(self, S, a_prev, xi, f):
+        # Scene-distance features remain visible to the Actor, but their sampled
+        # collision geometry currently has unstable CUDA-compiled derivatives at
+        # coincident/inside surfaces. Keep tracking and proprioception gradients
+        # active while treating this privileged geometry as a measured feature.
         return torch.cat((super().obs(S[:6], a_prev, xi[..., :33], f),
-                          self.geometry.actor_features(S)), -1)
+                          self.geometry.actor_features(S).detach()), -1)
 
     def reward(self, S, f, a, a_prev, terms=False):
         m, c = self.motion, self.ledge_reward_cfg
@@ -101,7 +105,9 @@ class LedgeMDP(MDP):
             (m.body_p[f], m.body_R[f], m.body_v[f], m.body_w[f]), a, a_prev,
             self.soft_lo, self.soft_hi, self.cfg, self.control_dt, terms,
         )
-        geom = self.geometry(S, body_state=bodies)
+        # Preserve the numeric shaping terms and diagnostics while avoiding the
+        # unstable signed-distance backward path in CUDA-compiled imagination.
+        geom = {key: value.detach() for key, value in self.geometry(S, body_state=bodies).items()}
         phase = m.back_weight[f] * m.back_required[f]
         stance = m.planned_stance[f].to(geom["foot_height"].dtype)
         # Only planned support near the platform incurs edge/slip costs. The
@@ -142,16 +148,16 @@ class LedgeMDP(MDP):
             S[:6], bodies[0][..., self.kin.tracked_idx, :], m.root_p[f], m.root_R[f],
             m.q[f], m.body_p[f], xi[..., :33],
         )
-        geom = self.geometry(S, body_state=bodies)
+        geom = {key: value.detach() for key, value in self.geometry(S, body_state=bodies).items()}
         context = torch.stack((geom["back_distance_sq"], geom["alignment"],
                                geom["illegal_clearance"], geom["wall_clearance"],
                                geom["platform_clearance"], m.back_weight[f] * m.back_required[f]), -1)
-        return torch.cat((robot, self.geometry.actor_features(S, body_state=bodies), context,
+        return torch.cat((robot, self.geometry.actor_features(S, body_state=bodies).detach(), context,
                           m.planned_stance[f].to(robot.dtype)), -1)
 
     def _ledge_margins(self, S, f, tz=None, tt=None):
         c = self.ledge_reward_cfg
-        geom = self.geometry(S)
+        geom = {key: value.detach() for key, value in self.geometry(S).items()}
         root_drop = self.motion.root_p[f][..., 2] - S[0][..., 2]
         gravity_cos = (S[1][..., 2, :] * self.motion.root_R[f][..., 2, :]).sum(-1)
         height_width = c.height_temperature if tz is None else tz
