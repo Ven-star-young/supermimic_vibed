@@ -66,6 +66,13 @@ force contract for strict checkpoint identity. Force-only finetuning may reuse
 Actor/WM; reward, reference, observation, physics and network contracts must match.
 The10k continuation uses500WM-only +500WM/Critic +9000joint-update iterations,
 fresh Critic/optimizers/clock, Actor LR5e-5 and frozen Actor normalizers.
+The separate ledge_outward_force_scratch config initializes all networks from
+scratch for20000iterations (500WM-only +19500joint updates). Its10N force uses
+reference back_required at each transition's start frame, independent of actual
+rootX. RSI primes the sampled frame's force; the post-step event prepares f+1.
+This gate is recorded under a separate force schema; legacy rootX checkpoints
+keep their exact metadata. Evaluation remains zero-force, and neither mode adds
+force or reference-phase channels to WM inputs.
 See docs/ledge-workflow.md for parameters and validation.
 The current video11 reference trims45 initial frames and shortens the first
 weight transfer, preserving the accepted entry and core poses. The end of the

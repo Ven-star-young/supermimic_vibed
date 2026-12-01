@@ -23,9 +23,16 @@ def external_force_metadata(cfg):
     if cfg.magnitude_n == 0:
         return False
     values = asdict(cfg)
+    mode = values.pop("gate")
     values["application_point"] = list(values["application_point"])
-    return {"schema": "ledge-outward-x-v1", "body": "torso_link",
-            "direction_world": [0.0, 1.0, 0.0], "gate": "root_x_narrow_ledge_quintic",
+    if mode == "root_x":
+        schema, gate = "ledge-outward-x-v1", "root_x_narrow_ledge_quintic"
+    elif mode == "reference_back":
+        schema, gate = "ledge-outward-reference-v1", "reference_back_required_start_frame"
+    else:
+        raise ValueError(f"Unsupported Ledge force gate: {mode}")
+    return {"schema": schema, "body": "torso_link",
+            "direction_world": [0.0, 1.0, 0.0], "gate": gate,
             "update": "control_step_hold", "config": values}
 
 
@@ -35,11 +42,18 @@ def external_force_config(metadata):
         return LedgeForceCfg()
     if not isinstance(metadata, dict):
         raise ValueError("Ledge checkpoint must declare a supported external_force contract")
+    schema = metadata.get("schema")
+    if schema == "ledge-outward-x-v1":
+        mode = "root_x"
+    elif schema == "ledge-outward-reference-v1":
+        mode = "reference_back"
+    else:
+        raise ValueError("Unsupported Ledge checkpoint external_force schema")
     values = metadata.get("config")
-    if not isinstance(values, dict) or set(values) != set(asdict(LedgeForceCfg())):
+    if not isinstance(values, dict) or set(values) != {"magnitude_n", "ramp_width_m", "application_point"}:
         raise ValueError("Ledge checkpoint external_force config fields do not match the task schema")
     try:
-        cfg = LedgeForceCfg(**values)
+        cfg = LedgeForceCfg(**values, gate=mode)
     except (TypeError, ValueError) as error:
         raise ValueError("Invalid Ledge checkpoint external_force configuration") from error
     if metadata != external_force_metadata(cfg):

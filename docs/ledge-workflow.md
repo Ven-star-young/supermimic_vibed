@@ -176,3 +176,26 @@ play/evaluation实际施力始终为零，保存的训练外力配置仅保持ch
 梯度与损失有限；保存的新模型以play模式严格加载，在窄路RSI初态及步进中力／力矩均为零。
 这些验证脚本和短测模型位于项目外的`~/.cache/supermimic-validation/ledge_outward_force/`，
 没有启动完整10000轮训练；后续策略效果按回传模型单独评测。
+
+## 从零训练：reference贴背阶段施力
+
+`configs/ledge_outward_force_scratch.json`从随机权重初始化Actor、WM和Critic，训练20000轮。
+`resume=false`，所有checkpoint初始化入口均为`null`；Actor归一化正常更新。
+沿用从零训练的学习率`2e-4`和前500轮仅WM预热，之后19500轮联合更新，
+不使用旧微调配置的500轮额外适应期或固定归一化。每卡4096环境、1024/512 batch保持不变。
+
+`outward_force_cfg.gate="reference_back"`时，当前控制转移起始帧的`motion.back_required[f]`
+为真就施加10N世界+Y外力，否则力与力矩为零；实际rootX不参与门控。
+因此reference要求贴背时，即使策略停留在宽平台或偏离原轨迹，外力仍存在。
+作用点、实际COM对应力矩和20ms保持方式与原配置一致；位置渐变参数`ramp_width_m`在此模式下不使用。
+reset按新RSI帧初始化，step事件按下一帧准备，确保进入／退出贴背阶段时无一帧滞后。
+本配置沿用`1e9`秒command重采样周期，回合内不另行重采样reference。
+
+```bash
+./run_ledge.sh --config configs/ledge_outward_force_scratch.json --check
+./run_ledge.sh --config configs/ledge_outward_force_scratch.json
+```
+
+旧`configs/ledge_outward_force.json`默认仍为`gate="root_x"`，继续支持既有微调模型。
+两种门控使用不同外力metadata，旧位置门控checkpoint身份不变；评测均自动关闭外力。
+reference相位控制外力，但没有增加WM输入通道；完整训练效果由后续零力回放与指标评测验证。

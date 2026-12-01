@@ -1,8 +1,9 @@
-"""Deterministic outward loading over the narrow ledge, without extra observations."""
+"""Outward loading gated by root position or the reference back-contact phase."""
 
 from dataclasses import dataclass
 import math
 from numbers import Real
+from typing import Literal
 
 import torch
 from mjlab.managers.manager_base import ManagerTermBase
@@ -15,8 +16,11 @@ class LedgeForceCfg:
     magnitude_n: float = 0.0
     ramp_width_m: float = .10
     application_point: tuple[float, float, float] = (-.066643, 0., .212466)
+    gate: Literal["root_x", "reference_back"] = "root_x"
 
     def __post_init__(self):
+        if self.gate not in ("root_x", "reference_back"):
+            raise ValueError("Ledge force gate must be root_x or reference_back")
         for name in ("magnitude_n", "ramp_width_m"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(value):
@@ -37,9 +41,9 @@ class LedgeForceCfg:
 class LedgeOutwardForce(ManagerTermBase):
     """Prepare a world +Y wrench for the next control step, including after RSI.
 
-    The ramp depends only on current root X in scene coordinates. The force and
-    point-equivalent torque are sampled once per control step and held through
-    its physics substeps; this is not a substep follower-force controller.
+    root_x uses a spatial ramp; reference_back uses the planned back_required
+    label at the start of the transition being loaded. Force and point-equivalent
+    torque are held through the control step's physics substeps.
     Play always clears the wrench while retaining the training force config.
     """
 
@@ -53,7 +57,7 @@ class LedgeOutwardForce(ManagerTermBase):
         _, scene = selected_asset(command_cfg)
         center, half_size = scene["platform_center"][1], scene["platform_half_size"][1]
         self.low, self.high = float(center[0] - half_size[0]), float(center[0] + half_size[0])
-        if 2 * self.cfg.ramp_width_m > self.high - self.low:
+        if self.cfg.gate == "root_x" and 2 * self.cfg.ramp_width_m > self.high - self.low:
             raise ValueError("Ledge force ramps must fit within the narrow ledge")
         self.point = torch.tensor(self.cfg.application_point, device=env.device, dtype=torch.float32)
         self.force = torch.zeros(env.num_envs, 1, 3, device=env.device)
@@ -72,10 +76,20 @@ class LedgeOutwardForce(ManagerTermBase):
         self.force[ids] = 0.
         self.torque[ids] = 0.
         self._write(env_ids)
-        self(self._env, env_ids)
+        command = self._env.command_manager.get_term("motion")
+        frames = command.time_steps if self.cfg.gate == "reference_back" else None
+        self._apply(self._env, env_ids, frames)
 
     @torch.no_grad()
     def __call__(self, env, env_ids=None):
+        # Step events run after physics but before the command advances f.
+        # Prepare f+1 for the next integration; reset above primes f itself.
+        command = env.command_manager.get_term("motion")
+        frames = command.transition_frame if self.cfg.gate == "reference_back" else None
+        self._apply(env, env_ids, frames)
+
+    @torch.no_grad()
+    def _apply(self, env, env_ids, reference_frames):
         command = env.command_manager.get_term("motion")
         ids = slice(None) if env_ids is None else env_ids
         self.force[ids] = 0.
@@ -89,10 +103,13 @@ class LedgeOutwardForce(ManagerTermBase):
             point_world = data.xpos[ids, body] + rotation @ self.point
             lever = point_world - data.xipos[ids, body]
             finite = torch.isfinite(x) & torch.isfinite(lever).all(-1)
-            entry = ((x - self.low) / self.cfg.ramp_width_m).clamp(0., 1.)
-            exit = ((self.high - x) / self.cfg.ramp_width_m).clamp(0., 1.)
-            smooth = lambda u: u ** 3 * (10 + u * (-15 + 6 * u))
-            magnitude = self.cfg.magnitude_n * smooth(entry) * smooth(exit)
+            if self.cfg.gate == "reference_back":
+                magnitude = self.cfg.magnitude_n * command.motion.back_required[reference_frames[ids]].to(x.dtype)
+            else:
+                entry = ((x - self.low) / self.cfg.ramp_width_m).clamp(0., 1.)
+                exit = ((self.high - x) / self.cfg.ramp_width_m).clamp(0., 1.)
+                smooth = lambda u: u ** 3 * (10 + u * (-15 + 6 * u))
+                magnitude = self.cfg.magnitude_n * smooth(entry) * smooth(exit)
             self.force[ids, 0, 1] = torch.where(finite, magnitude, 0.)
             # xipos includes the per-environment torso COM randomization.
             # Invalid terminal worlds are reset by Replay after env.step;
