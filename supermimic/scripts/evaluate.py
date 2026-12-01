@@ -218,8 +218,9 @@ def _restore_open_door_config(cfg, checkpoint):
 
 
 def _restore_ledge_config(cfg, checkpoint):
-    """Restore the saved ledge reward/physics before building the static scene."""
+    """Restore training identity; play keeps the saved outward force disabled."""
     from supermimic.tasks.ledge.commands import LedgeCommandCfg
+    from supermimic.tasks.ledge.task import external_force_config
 
     command, metadata = cfg.commands["motion"], checkpoint.get("task") or {}
     if not isinstance(command, LedgeCommandCfg):
@@ -233,6 +234,7 @@ def _restore_ledge_config(cfg, checkpoint):
         if not isinstance(values, dict) or set(values) != set(asdict(current)):
             raise ValueError(f"Ledge checkpoint {saved} fields do not match the task schema")
         updates[field] = replace(current, **values)
+    updates["outward_force_cfg"] = external_force_config(metadata.get("external_force"))
     # The scene's lazy spec factory intentionally shares this command object.
     for field, value in updates.items():
         setattr(command, field, value)

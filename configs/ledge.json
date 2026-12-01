@@ -32,7 +32,7 @@
   "task": {
     "motion_dir": "data/motions/ledge_video11/video11_g1_ledge.npz",
     "scene_xml": null,
-    "episode_length_s": 40.0,
+    "episode_length_s": 45.0,
     "history_length": 10,
     "goal_frames": 10,
     "sampling_mode": "adaptive",

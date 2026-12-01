@@ -138,37 +138,60 @@ uv run python tools/replay_motion.py data/motions/ledge_video9/video9_g1_ledge.n
 ### video11 加长贴背窄路：仅局部修正
 
 当前文件为 `data/motions/ledge_video11/video11_g1_ledge.npz` 与同名 XML/JSON。
-项目当前选用此局部修正版：1112 帧、30 Hz，NPZ SHA-256 为
-`9424f50919ba53b089c574232d9987c95293f148671cb1b6487947328e418ab6`。
-后续使用这一 NPZ 和配套 XML；当前目录顶层只有这一条动作，历史版本位于 `archive/`。
-场景保持 1.263 m 长、22 cm 宽、1.2 m 高，已移除起终平台的蓝色和绿色标记。已撤下整段 donor 进出场替换，
-恢复 `archive/long_22cm/` 的 video11 动作，只保留下列局部修改：
+当前连续横移版为1223帧、30Hz，末帧40.733秒；训练为2037帧、50Hz，末帧40.72秒。
+NPZ SHA-256：`830391f332647119fef3c9ce68890c81f21ae91dfd3ac5d807907737c909c884`。
+场景保持1.263m长、22cm宽、1.2m高；XML字节不变，无蓝色／绿色区域标记。
 
-- 源第 55:145 帧仅平滑臂关节高频噪声，最大改动约 1.79°；初段根、腿和腰不改。
-- 两段原双支撑停顿只压缩时间，不更换姿态或步序，约 4.6/2.7 s 缩至 1.8/1.2 s。
-- 源第 1148:1208 帧局部调整第一次离场左脚落点 Y+14 cm，随后接回原第二步落点；
-  只重新求解这 60 帧的根和腿，上肢和整体离场顺序保持。
+- 初始等待裁掉45帧，首次摆脚为0.4秒；原72–118帧双支撑缩为20间隔。
+- 相对于早期1292帧版，原119–975帧完整对应当前48–904帧，姿态和接触标签逐元素保留。
+- 高台横移与末端横移之间的两次右脚摆步合并成一次。原1253帧版的904–954区间
+  由50间隔缩为20间隔，右脚连续前移16.21cm、抬脚3cm，左脚支撑锁定。
+  根及上身采用匹配两端速度／加速度的五次过渡，局部修正背部接触并求解腿部IK。
+- 只重建905–923的19个内部样本；原0–904全部保留，原954–1252逐元素对应当前924–1222。
+  删除1秒的停步与重复起步后，步序为左887→右905→左940→右958，跨接缝同脚周期53帧／1.767秒。
+  衔接处无额外双支撑等待；正常换脚支撑保持。
+- 末端横移到根X=1.95m后，仍使用OpenDoor `[668,819)` 沿+Y直行0.6m；
+  自然起步／减速与0.5秒站稳均保留，直行离场姿态与修改前逐元素相同。
+  最终根约`(1.9500,0.6702,1.9728)m`，足底距平台边界至少23.03cm。
 
-最终1112帧、30Hz，视频37.07秒。输出中948个未编辑的采样姿态与基准逐元素一致
-（四元数读写允许归一化舍入）。未使用 donor 片段；`base_frame_coordinate` 记录精确源时间，
-`base_frame_index` 标记整数源帧，停顿中的非整数位置仅作插值。
+连接段邻域的根速度峰值0.463→0.224m/s，加速度4.349→1.476m/s²；
+关节速度峰值2.331→1.800rad/s，加速度42.724→21.244rad/s²。
+全片训练episode上限仍为45秒。
 
 ```bash
 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
-  .venv/bin/python -m tools.prepare_ledge_scene --local-repair --overwrite
+  .venv/bin/python -m tools.prepare_ledge_scene --connect-sideways \
+  --output data/motions/ledge_video11/archive/continuous_crossing_20261130/video11_g1_ledge.npz --overwrite
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
+  .venv/bin/python -m tools.prepare_ledge_scene --straight-exit \
+  --source data/motions/ledge_video11/archive/continuous_crossing_20261130/video11_g1_ledge.npz --overwrite
 .venv/bin/python tools/replay_motion.py data/motions/ledge_video11/video11_g1_ledge.npz \
   --scene-xml data/motions/ledge_video11/video11_g1_ledge.xml
 ```
 
-局部修正默认读取 `archive/long_22cm/video11_g1_ledge.npz`，禁止覆盖来源。
-`--video11` 仍生成基础加长版本。被拒绝的整段替换及其生成器保存在
-`archive/rejected_full_transition/`，不再是当前入口。
+`--connect-sideways`读取并保护`archive/before_continuous_join_20261130/video11_g1_ledge.npz`，
+输出1057帧横移中间资产；`--straight-exit`从该资产末帧接入已认可的直行离场。
+JSON的`continuous_join`记录剪接边界和删除帧数；`join_source_frame_index`追溯1253帧输入的保留部分。
+`pacing_source_frame_coordinate/index`追溯更早的1292帧版，`base_frame_coordinate/index`指向直接输入，
+`donor_frame_coordinate`指向OpenDoor。生成段索引为−1。
 
-`results/ledge_video11/entry_comparison.mp4` 对比前7秒原动作与局部平滑结果；
-完整回放、脚尖近景及检查结果在同一目录。
-30/50/120Hz全部通过贴背、足底支撑与左右脚碰撞检查；脚间最小mesh净距约3.86cm，
-最大台面穿入约0.004/0.732/0.764mm。准静态检查822/1112帧可行，仍不代表全程静力可行
-或机器人闭环稳定通行。计划标签不是实测接触力。
+上一版1253帧reference和生成器保存在`archive/before_continuous_join_20261130/`；
+更早的高度修正版、节奏／直行版及其各自中间资产继续保留在已有archive目录，来源链不覆盖。
+
+归档与checkpoint对应关系：
+
+- `archive/before_pacing_straight_20261130/`：本轮前1292帧OpenDoor斜行版，NPZ哈希
+  `2e2d9b2824e65b0bbb521ba8e64e99befcb0896d8ed889242f18fbc3a5fe7ea1`，对应2026-11-30传回的模型。
+- `archive/pre_exit_extension_20261129/`：旧1112帧训练reference，NPZ哈希
+  `9424f50919ba53b089c574232d9987c95293f148671cb1b6487947328e418ab6`，对应更早的1k–10k模型。
+- `archive/before_opendoor_exit_20261129/`：接入OpenDoor前的1292帧版。
+  被拒绝的整段替换仅留在`archive/rejected_full_transition/`，没有用于当前reference。
+
+当前回放为`results/ledge_video11/reference.mp4`，末段为`exit_pacing_straight.mp4`，
+本次连续衔接对比为`transition_comparison.mp4`；`initial_comparison.mp4`保留开头缩时的历史对比。
+独立验证汇总在`results/ledge_video11/validation.json`，覆盖来源保留、30/50/120Hz、
+生产nearest50接触标签、足底支撑、墙面／脚间碰撞、关节限位及生产reference终止条件。
+距离API不一致样本另经独立凸包分离轴检查；这是运动学检查，本轮reference尚未经过闭环训练验证。
 
 ### 高台窄路完整流程
 

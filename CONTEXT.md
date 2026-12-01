@@ -55,8 +55,32 @@ physical boundaries.
 Additional stability terms are nonpositive costs, preserving the tracking return
 ceiling. Exact reference resets avoid injecting initial wall/edge violations; RSI,
 observation noise and the existing robot physical randomization remain available.
-No constant or transient external force, force input, tactile/vision policy encoder,
-or WM memory is added. See docs/ledge-workflow.md for thresholds and validation.
+The default ledge config has no external force. The optional outward-force config
+applies10N along world+Y at a fixed torso rear point, gated only by current rootX
+over the narrow ledge with0.10m quintic entry/exit ramps. Point-equivalent torque
+uses the actual randomized COM; the wrench is held for each20ms control interval.
+No force input, contact prediction head, tactile/vision encoder or WM memory is
+added: WM fits the forced real transitions through its existing state/action inputs.
+Play/evaluation always disables the wrench while preserving the saved training
+force contract for strict checkpoint identity. Force-only finetuning may reuse
+Actor/WM; reward, reference, observation, physics and network contracts must match.
+The10k continuation uses500WM-only +500WM/Critic +9000joint-update iterations,
+fresh Critic/optimizers/clock, Actor LR5e-5 and frozen Actor normalizers.
+See docs/ledge-workflow.md for parameters and validation.
+The current video11 reference trims45 initial frames and shortens the first
+weight transfer, preserving the accepted entry and core poses. The end of the
+crossing flows directly into three sideways pairs: the closing right step and
+next right step are merged into one20-interval swing, removing30 frames of the
+stop/restart. Only19 interior samples are rebuilt; the prefix through904 and
+suffix from old954 onward are preserved exactly, with the suffix1s earlier.
+The departure uses OpenDoor frames668:819 with fixed rootX=1.95m and0.6m forward
+(+Y) travel. It ends with a0.5s hold; the training time limit remains45s. The
+reference is1223@30Hz→2037@50Hz (40.72s). Source mappings distinguish exact samples
+and generated frames. The previous1253-frame reference is archived under
+archive/before_continuous_join_20261130. The1292-frame reference used by the
+2026-11-30_12-50-01 checkpoints stays byte-identical under archive/before_pacing_straight_20261130;
+older1112-frame checkpoints use archive/pre_exit_extension_20261129. Select the
+matching archived reference when evaluating existing checkpoints.
 
 ## Numerical contracts
 

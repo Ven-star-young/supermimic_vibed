@@ -13,8 +13,38 @@ from ..base import TrackingTask
 from ..g1_tracking.task import validate_env_cfg
 from .assets import selected_asset, selected_paths
 from .dynamics import LedgeDynamics
+from .events import LedgeForceCfg
 from .geometry import LedgeGeometry
 from .mdp import LedgeMDP
+
+
+def external_force_metadata(cfg):
+    """Record the training force contract even when play disables its application."""
+    if cfg.magnitude_n == 0:
+        return False
+    values = asdict(cfg)
+    values["application_point"] = list(values["application_point"])
+    return {"schema": "ledge-outward-x-v1", "body": "torso_link",
+            "direction_world": [0.0, 1.0, 0.0], "gate": "root_x_narrow_ledge_quintic",
+            "update": "control_step_hold", "config": values}
+
+
+def external_force_config(metadata):
+    """Accept the legacy zero-force contract or the complete supported force schema."""
+    if metadata is False:
+        return LedgeForceCfg()
+    if not isinstance(metadata, dict):
+        raise ValueError("Ledge checkpoint must declare a supported external_force contract")
+    values = metadata.get("config")
+    if not isinstance(values, dict) or set(values) != set(asdict(LedgeForceCfg())):
+        raise ValueError("Ledge checkpoint external_force config fields do not match the task schema")
+    try:
+        cfg = LedgeForceCfg(**values)
+    except (TypeError, ValueError) as error:
+        raise ValueError("Invalid Ledge checkpoint external_force configuration") from error
+    if metadata != external_force_metadata(cfg):
+        raise ValueError("Unsupported Ledge checkpoint external_force schema or force rule")
+    return cfg
 
 
 class LedgeTask(TrackingTask):
@@ -38,8 +68,18 @@ class LedgeTask(TrackingTask):
             "robot_reward": asdict(self.mdp.cfg),
             "observation": asdict(self.mdp.observation_cfg),
             "robot_physics": asdict(command.physical_cfg),
-            "external_force": False,
+            "external_force": external_force_metadata(command.outward_force_cfg),
         }
+
+    def validate_finetune_checkpoint(self, checkpoint):
+        """Reuse Actor/WM only when the declared external force is the sole change."""
+        metadata = checkpoint.get("task")
+        if not isinstance(metadata, dict):
+            raise ValueError("Ledge fine-tuning requires checkpoint task metadata")
+        external_force_config(metadata.get("external_force"))
+        current = self.checkpoint_metadata()
+        self.validate_checkpoint({**checkpoint, "task": {
+            **metadata, "external_force": current["external_force"]}})
 
 
 def build_task(motion_dir=None, *, device="cuda:0", play=False, motion=None, kin=None, cfg=None):

@@ -7,7 +7,15 @@
 ## 数据与场景
 
 默认读取 `data/motions/ledge_video11/video11_g1_ledge.npz` 和同名 XML/JSON。
-当前认可版本为1112帧、30Hz，训练重采样为1852帧、50Hz，末帧时刻37.02秒。
+当前连续横移版为1223帧、30Hz，训练重采样为2037帧、50Hz，末帧时刻40.72秒。
+首次摆脚仍为0.4秒；进场和窄路主体保留。接缝的右脚小步与下一次右脚起步合并为
+一次20间隔（0.667秒）摆步，删除中间30帧停步／重启，继续按左→右→左横移。
+跨接缝同脚周期为53帧（1.767秒），接近主体节奏。只重建内部19帧，
+原904帧及之前、原954帧及之后的动作逐元素保持，后段时间提前1秒。
+离墙仍使用OpenDoor `kimodo_back_door_cycle.npz`的668–818帧，
+固定根X=1.95m、沿+Y直行0.6m；末端站稳半秒，足底距平台外边界至少23.03cm。
+`2026-11-30_12-50-01`训练模型使用的上一版reference在`archive/before_pacing_straight_20261130/`；
+`2026-11-30_23-37-47`使用当前连续横移版（SHA256前缀`830391`）。评测应选择各自训练reference。
 资产加载检查NPZ和XML哈希以及计划字段；不会重生成reference，也不读取archive中的候选动作。
 动作修改和原始来源见 [reference说明](motion-and-assets.md#video11-加长贴背窄路仅局部修正)。
 
@@ -19,7 +27,8 @@
 保留基础机器人摩擦、关节校准和躯干COM随机化。平台摩擦设置为训练摩擦范围下界，
 使等优先级接触中实际采用的摩擦系数与机器人物理context一致；play使用标称摩擦。
 墙面仍使用源资产固定摩擦0.7及其优先级。几何不随reset改变。
-首版没有恒力或短时推力，任何网络输入均不含外力标签。
+默认`configs/ledge.json`没有外力；向外力微调使用独立`configs/ledge_outward_force.json`。
+任何网络输入均不含外力标签，reference、reward及网络结构沿用默认任务。
 
 ## 模型输入
 
@@ -95,11 +104,75 @@ Ledge 的几何量在 Actor 反向路径中停止梯度。基础 tracking reward
 环境数和batch均为每卡数值：WM每批1024个8步窗口，Actor每批512条32步想象轨迹。
 Replay保留256步，共1,048,576条转移；Critic每轮将16,384个想象状态拆成4个minibatch。
 原生训练入口与JSON入口使用相同的环境数和batch默认值，play仍为1个环境。
-原有本体观测噪声和机器人参数随机化仍开启。episode上限40秒，可容纳完整参考。
+原有本体观测噪声和机器人参数随机化仍开启。episode上限45秒，可容纳完整参考。
 训练输出位于 `logs/rsl_rl/supermimic_ledge/`。checkpoint记录输入语义、物理参数、
 奖励阈值和reference／场景哈希，拒绝不同场景或旧任务checkpoint直接加载。
-定量评估会在创建场景前恢复checkpoint中的奖励、观测和物理配置；更换reference仍需显式指定。
+定量评估会在创建场景前恢复checkpoint中的奖励、观测、物理和训练外力配置；
+play/evaluation实际施力始终为零，保存的训练外力配置仅保持checkpoint身份与来源。
+更换reference仍需显式指定。
+使用此前1112帧reference训练的模型时，显式选择保留原哈希的归档：
+
+```bash
+.venv/bin/python -m supermimic.scripts.evaluate \
+  --task Mjlab-SuperMimic-Ledge-Unitree-G1 \
+  --checkpoint-file /absolute/path/previous_model.pt \
+  --motion-dir data/motions/ledge_video11/archive/pre_exit_extension_20261129/video11_g1_ledge.npz
+```
 
 任务接入验证包括全参考几何／终止检查、GPU物理步进、真实与张量奖励一致性、
 短程WM／Actor／Critic更新及checkpoint往返。短程检查不代表已训练出完整通行策略；
 后续需要报告从起点到终点的成功率、掉落率和贴背保持情况，再加入短时推力测试恢复能力。
+
+## 窄路向外力微调
+
+`configs/ledge_outward_force.json`从`2026-11-30_23-37-47_video11_back_ledge/model_10000.pt`
+复用Actor、WM和归一化统计；新建Critic、优化器和训练计数。新增10000轮，不是从旧iteration10000直接resume。
+
+| 项目 | 设置 |
+|---|---|
+| 外力方向与幅值 | 世界+Y（离墙方向），满幅10N |
+| 作用点 | torso_link局部`(-0.066643,0,0.212466)m`，位于合法背部区域 |
+| 作用区间 | 实际rootX位于窄路范围约`[0.30,1.56316]m`；两端各0.10m五次平滑增减 |
+| 力矩 | `(世界作用点−实际躯干COM)×力`，包含COM随机化 |
+| 更新 | 每20ms控制步计算一次，力与力矩在4个5ms物理子步内保持 |
+| 第1–500轮 | 仅WM更新 |
+| 第501–1000轮 | WM与Critic更新，Actor固定 |
+| 第1001–10000轮 | WM、Critic、Actor联合更新，共9000轮Actor更新 |
+| 学习率 | WM/Critic为`2e-4`，Actor为`5e-5`，沿用原余弦调度 |
+| Actor归一化 | 全程固定继承统计 |
+| 规模 | 每卡4096环境；WM batch1024、Actor batch512；每200轮保存 |
+
+力的开关只由当前实际位置决定，不依赖reference帧、随机计时器或训练轮数。
+机器人离开窄路到宽平台后力为零，包含最终离墙直行。每次RSI reset后按新姿态初始化外力；
+部分环境reset不会残留上一回合的力，也不覆盖其它环境。评测模式清零力和力矩。
+训练时WM正常学习施力后的真实转移，未在想象中重复显式叠加同一外力。
+
+```bash
+./run_ledge.sh --config configs/ledge_outward_force.json --check
+./run_ledge.sh --config configs/ledge_outward_force.json
+```
+
+配置中的初始化路径相对项目根目录：
+`logs/rsl_rl/supermimic_ledge/2026-11-30_23-37-47_video11_back_ledge/model_10000.pt`。
+如超算存放位置不同，使用现有覆盖参数：
+
+```bash
+./run_ledge.sh --config configs/ledge_outward_force.json \
+  --agent.finetune-checkpoint /absolute/path/model_10000.pt
+```
+
+普通resume仍严格核对全部metadata；专用finetune校验仅允许外力契约变化。
+旧零力模型继续使用`external_force=False`；新模型记录方向、位置门控、控制步保持方式和具体参数。
+模型评测恢复训练契约后再以零力运行，不通过篡改metadata绕过兼容检查。
+
+完整训练在超算执行，回传模型后按同一组标称／32个随机物理情景做零力评测。
+成功目标是保持稳定通过，并使预定窄路阶段的合法背部接触占比均值达到80%；
+同时报告逐轨迹接触占比、最长脱离时间、滑移和跟踪误差。接触率分母采用reference预定窄路阶段，
+提前终止的未执行后缀计为未满足，避免通过不进入窄路获得虚高接触率。
+10N是首轮试验幅度，局部功能测试不证明训练收益或该接触目标已经达到。
+
+本地验证已覆盖旧10k权重严格迁移、67项配置／checkpoint契约检查、36项独立力学与reset检查，
+以及45项原生GPU检查。编译训练短测以1＋1＋1轮缩短日程验证三个阶段，Actor更新记录为0/0/1，
+梯度与损失有限；保存的新模型以play模式严格加载，在窄路RSI初态及步进中力／力矩均为零。
+这些验证脚本和短测模型位于项目外的`~/.cache/supermimic-validation/ledge_outward_force/`，
+没有启动完整10000轮训练；后续策略效果按回传模型单独评测。

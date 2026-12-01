@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 import torch
 
 from ...mdp.commands import MotionCommand, MotionCommandCfg
+from .events import LedgeForceCfg
 from .mdp import LedgeRewardCfg
 
 
@@ -12,6 +13,7 @@ from .mdp import LedgeRewardCfg
 class LedgeCommandCfg(MotionCommandCfg):
     scene_xml: str | None = None
     ledge_reward_cfg: LedgeRewardCfg = field(default_factory=LedgeRewardCfg)
+    outward_force_cfg: LedgeForceCfg = field(default_factory=LedgeForceCfg)
 
     def build(self, env):
         return LedgeCommand(self, env)

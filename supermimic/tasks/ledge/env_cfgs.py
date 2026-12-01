@@ -5,11 +5,13 @@ from functools import partial
 import os
 
 from mjlab.envs import ManagerBasedRlEnvCfg
+from mjlab.managers.event_manager import EventTermCfg
 
 from ...assets.g1.g1_constants import make_g1_robot_cfg
 from ..g1_tracking.env_cfgs import make_env_cfg as make_tracking_env_cfg
 from .assets import DEFAULT_MOTION, configure_scene, make_robot_spec
 from .commands import LedgeCommandCfg
+from .events import LedgeOutwardForce
 
 
 @dataclass(kw_only=True)
@@ -35,5 +37,8 @@ def make_env_cfg(play=False):
     robot = make_g1_robot_cfg(interaction_collisions=True)
     robot.spec_fn = make_robot_spec
     baseline.scene.entities["robot"] = robot
-    baseline.episode_length_s = 40.0
+    # Register even when disabled: JSON and checkpoint restoration set the
+    # command's force config after this factory has built its defaults.
+    baseline.events["outward_force"] = EventTermCfg(func=LedgeOutwardForce, mode="step")
+    baseline.episode_length_s = 45.0
     return LedgeEnvCfg(**vars(baseline))
