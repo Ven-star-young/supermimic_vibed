@@ -128,7 +128,7 @@ class MotionCommand(CommandTerm):
 
     @property
     def command(self):
-        return self.motion.goal(self.time_steps, self.cfg.goal_frames)
+        return self.task.goal(self.time_steps, self.cfg.goal_frames, self.xi)
 
     @property
     def transition_frame(self):

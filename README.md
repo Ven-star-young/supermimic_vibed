@@ -30,6 +30,7 @@ Original implementation: **Chong Zhang** (ETH Zurich). Code license: [MIT](LICEN
 
 - [模型维度、坐标系和优化路径](docs/task-specific-sitting-design.md)
 - [reference选择、训练配置、多卡、部署](docs/sitting-workflow.md)
+- [Sitting 接触标签查看器与 contact expert 训练](docs/sitting-contact.md)
 - [OpenDoor数据适配、统一状态奖励与训练](docs/open-door-workflow.md)
 - [OpenDoorSide独立配置、右侧接触奖励与训练](docs/open-door-side-workflow.md)
 - [数据源转换、纯运动学回放、碰撞资产](docs/motion-and-assets.md)
@@ -130,7 +131,8 @@ CUDA_VISIBLE_DEVICES=0,1 OMP_NUM_THREADS=4 \
 
 每卡环境数至少覆盖训练split的椅型数。现有选择为83把训练椅、22把测试椅。
 默认WM/Actor batch128、Replay256步、前500迭代仅训练WM、每200迭代保存。
-用 `--agent-json /path/to/config.json` 覆盖学习参数；用
+用 `--agent-json /path/to/config.json` 配置 `training` 和 `task`（兼容原扁平学习参数）；
+接触实验在完整tracking配置旁增加 `task.contact_cfg` 开关和奖励设置。用
 `--resume /path/to/model_N.pt --iterations M` 追加M次迭代。显存随椅子碰撞复杂度、
 环境数和batch变化；上述环境数不承诺适配所有GPU和资产组合。
 

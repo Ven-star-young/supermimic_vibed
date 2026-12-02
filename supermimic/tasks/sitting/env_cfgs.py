@@ -9,6 +9,7 @@ from mjlab.envs import ManagerBasedRlEnvCfg
 from mjlab.entity import EntityCfg
 from mjlab.managers.event_manager import EventTermCfg
 from mjlab.managers.observation_manager import ObservationGroupCfg, ObservationTermCfg
+from mjlab.sensor import ContactMatch, ContactSensorCfg
 
 from ...assets import DATA_DIR
 from ...assets.g1.g1_constants import make_g1_robot_cfg
@@ -50,6 +51,15 @@ class SittingEnvCfg(ManagerBasedRlEnvCfg):
         if extra:
             raise ValueError(f"Sitting models only robot and chair; unsupported scene entities: {sorted(extra)}")
         command = self.commands["motion"]
+        sensors = tuple(sensor for sensor in self.scene.sensors if sensor.name != "chair_contact")
+        if command.contact_cfg.enabled:
+            robot_spec = self.scene.entities["robot"].spec_fn()
+            bodies = tuple(sorted({geom.parent.name for geom in robot_spec.geoms if geom.conaffinity & 2}))
+            sensors += (ContactSensorCfg(
+                name="chair_contact", primary=ContactMatch(mode="body", pattern=bodies, entity="robot"),
+                secondary=ContactMatch(mode="subtree", pattern="chair", entity=command.object_entity_name),
+                secondary_policy="error", fields=("force",), reduce="netforce", history_length=1,
+            ),)
         entities = {"robot": self.scene.entities["robot"], "chair": EntityCfg(
             spec_fn=partial(make_chair_spec, command),
             init_state=EntityCfg.InitialStateCfg(pos=(0., 0., 2.)))}
@@ -58,7 +68,7 @@ class SittingEnvCfg(ManagerBasedRlEnvCfg):
             previous = previous.keywords["previous"]
         self.sim = replace(self.sim, nconmax=max(512, self.sim.nconmax or 0),
                            njmax=max(2000, self.sim.njmax or 0))
-        self.scene = replace(self.scene, entities=entities, spec_fn=partial(
+        self.scene = replace(self.scene, entities=entities, sensors=sensors, spec_fn=partial(
             _size_contact_buffers, sim_cfg=self.sim, previous=previous,
             epa_horizon_capacity=self.epa_horizon_capacity))
         self.events = {**self.events, "object_physics": EventTermCfg(func=randomize_object_physics, mode="reset")}

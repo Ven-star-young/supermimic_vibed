@@ -75,8 +75,8 @@ class PolicyHistory(ManagerTermBase):
 
 def tracking_reward(env, command_name: str = "motion"):
     cmd = motion_command(env, command_name)
-    return cmd.mdp.reward(cmd.state(), cmd.transition_frame, env.action_manager.action,
-                          env.action_manager.prev_action)
+    return cmd.task.reward(cmd.state(), cmd.transition_frame, env.action_manager.action,
+                           env.action_manager.prev_action, cmd.xi)
 
 
 def tracking_failure(env, command_name: str = "motion"):

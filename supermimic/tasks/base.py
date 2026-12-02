@@ -38,6 +38,13 @@ class TrackingTask:
     def goal_dim(self, frames):
         return self.dimensions.goal_per_frame * frames
 
+    def goal(self, frame, frames, context=None):
+        """Reference goals may depend on a command saved with the transition."""
+        return self.motion.goal(frame, frames)
+
+    def reward(self, state, frame, action, previous_action, context=None):
+        return self.mdp.reward(state, frame, action, previous_action)
+
     def make_policy(self, history_length, goal_frames, geometry_bank=None):
         from .g1_tracking.models import Policy
         return Policy(self.dimensions.observation, self.goal_dim(goal_frames),

@@ -150,7 +150,11 @@ class SuperMimicRunner:
 
     def _wm_error(self, predicted, actual, mask, context=None):
         scale = torch.maximum(self.wm.out_norm.std(), self.error_floor)
-        error = (self.wm.state_error(predicted, self.dynamics.unpack(actual)) / scale).square().mean(-1)
+        actual_state = self.dynamics.unpack(actual)
+        if hasattr(self.wm, "prediction_loss"):
+            error = self.wm.prediction_loss(predicted, actual_state, scale)
+        else:
+            error = (self.wm.state_error(predicted, actual_state) / scale).square().mean(-1)
         return (error * mask).sum() / actual.shape[0], error[:, -1]
 
     def _imag_step(self, state, history, frame, context, normalized_context, goal):
@@ -159,10 +163,10 @@ class SuperMimicRunner:
         frame = frame + 1
         observation = self.mdp.add_noise(self.mdp.obs(state, action, context, frame))
         history = torch.cat((history[:, 1:], observation.unsqueeze(1)), 1)
-        return state, action, history, frame, self.motion.goal(frame, self.goal_frames)
+        return state, action, history, frame, self.task.goal(frame, self.goal_frames, context)
 
-    def _reward_term(self, state, frame, action, previous_action):
-        return self.mdp.reward(state, frame, action, previous_action), self.mdp.soft_termination(state, frame)
+    def _reward_term(self, state, frame, action, previous_action, context=None):
+        return self.task.reward(state, frame, action, previous_action, context), self.mdp.soft_termination(state, frame)
 
     def _critic_input(self, state, frame, normalized_context, goal):
         geometry = self.wm.encode_geometry(normalized_context)
@@ -244,6 +248,9 @@ class SuperMimicRunner:
         window = self.buffer.sample_windows(self.cfg.wm_batch, self.cfg.wm_window)
         predicted = self.wm_rollout(window["s"], window["a"], window["xi"])
         loss, last_error = self.wm_error(predicted, window["s1"], window["mask"], window["xi"])
+        self._wm_diagnostics = (self.wm.contact_diagnostics(
+            predicted, self.dynamics.unpack(window["s1"]), window["mask"])
+            if hasattr(self.wm, "contact_diagnostics") else {})
         self.opt_wm.zero_grad(set_to_none=True)
         loss.backward()
         if not distributed.average_gradients(self.opt_wm):
@@ -352,13 +359,13 @@ class SuperMimicRunner:
         try:
             # During adaptation only the imagined targets are no-grad; Critic fitting below is not.
             with torch.set_grad_enabled(update_actor):
-                goal = initial_goal = self.motion.goal(frame, self.goal_frames)
+                goal = initial_goal = self.task.goal(frame, self.goal_frames, context)
                 if cfg.pi_kl_coef > 0:
                     kl = self._policy_kl(self._replay_history(kl_historical),
-                        self.motion.goal(kl_start["f"], self.goal_frames), kl_start["xi"])
+                        self.task.goal(kl_start["f"], self.goal_frames, kl_start["xi"]), kl_start["xi"])
                 if cfg.teacher_mse_coef > 0:
                     prediction = self.pi(self._replay_history(teacher_historical),
-                        self.motion.goal(teacher_start["f"], self.goal_frames),
+                        self.task.goal(teacher_start["f"], self.goal_frames, teacher_start["xi"]),
                         self.task.geometry_ids(teacher_start["xi"]))
                     teacher_mse = (prediction.float() - teacher_start["teacher_action"].detach()).square().mean()
                 initial_state = state
@@ -373,7 +380,9 @@ class SuperMimicRunner:
                     goals.append(goal)
                 flatten = lambda values: torch.stack(values).flatten(0, 1)
                 all_states = tuple(flatten([step[i] for step in states]) for i in range(len(state)))
-                rewards, terminated = reward_term(all_states, flatten(frames), flatten(actions), flatten(previous_actions))
+                reward_context = context.unsqueeze(0).expand(horizon, -1, -1).flatten(0, 1)
+                rewards, terminated = reward_term(all_states, flatten(frames), flatten(actions),
+                                                  flatten(previous_actions), reward_context)
                 rewards, terminated = rewards.view(horizon, batch), terminated.view(horizon, batch)
                 survival = torch.cumprod(1 - terminated, 0)
                 alive_before = torch.cat((torch.ones(1, batch, device=self.device), survival[:-1]), 0)
@@ -512,6 +521,8 @@ class SuperMimicRunner:
                     model_loss, last_error = self.wm_update()
                 stats["wm_loss"].append(model_loss)
                 stats["wm_err8"].append(last_error)
+                for name, value in self._wm_diagnostics.items():
+                    stats.setdefault(name, []).append(value)
                 if iteration >= self.cfg.wm_only_iters:
                     results = self.policy_update(
                         update_actor=iteration >= self.cfg.wm_only_iters + self.cfg.model_adapt_iters)

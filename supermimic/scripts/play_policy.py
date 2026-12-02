@@ -110,6 +110,9 @@ def build_parser():
     parser.add_argument("--report", type=Path, help="Existing evaluation JSON to display in the browser")
     parser.add_argument("--depth-input", choices=("current", "constant"), default="current",
                         help="Depth students: current camera or a constant 4 m image for visual ablation")
+    parser.add_argument("--contact-mode", choices=("original", "single_off", "all_off"), default="original",
+                        help="Contact expert command mode for paired evaluations")
+    parser.add_argument("--contact-off-group", help="Region name to disable with --contact-mode single_off")
     return parser
 
 
@@ -139,6 +142,8 @@ class DeploymentCommandCfg(SittingCommandCfg):
     noise_scale: float = 1.
     start_frame: int = 0
     random_start: bool = False
+    contact_mode: str = "original"
+    contact_off_group: str | None = None
 
     def build(self, env):
         return DeploymentCommand(self, env)
@@ -159,6 +164,16 @@ class DeploymentCommand(SittingCommand):
 
     def reset_reference(self, env_ids):
         super().reset_reference(env_ids)
+        if self.cfg.contact_cfg.enabled:
+            from supermimic.tasks.sitting.contacts import GROUP_NAMES
+            mask = self.xi[env_ids, 46:61].clone().fill_(1)
+            if self.cfg.contact_mode == "all_off":
+                mask.zero_()
+            elif self.cfg.contact_mode == "single_off":
+                if self.cfg.contact_off_group not in GROUP_NAMES:
+                    raise ValueError(f"single_off requires --contact-off-group from {GROUP_NAMES}")
+                mask[:, GROUP_NAMES.index(self.cfg.contact_off_group)] = 0
+            self.xi[env_ids, 46:61] = mask
         if self.cfg.init_mode == "clean" or self.cfg.noise_scale == 0:
             return
         # Apply before the observation manager fills history. play=True remains
@@ -182,13 +197,22 @@ class DeploymentCommand(SittingCommand):
 def make_deployment_cfg(checkpoint, reference, args):
     reference = Path(reference).resolve()
     task = checkpoint["task"]
+    contact_cfg = None
+    if task.get("contact"):
+        from supermimic.tasks.sitting.contacts import ContactConfig
+        contact_cfg = ContactConfig(**task["contact"])
+    if getattr(args, "contact_mode", "original") != "original" and contact_cfg is None:
+        raise ValueError("Contact command modes require a contact expert checkpoint")
     scene = {"clips": [{"path": reference.name}]}
     cfg = scene_cfg(reference.parent, scene, cache_dir=args.cache_dir, num_envs=1,
-                    play=True, seed=args.seed, collision_profile=experiment_metadata(checkpoint).get("collision_profile", "default"))
+                    play=True, seed=args.seed, collision_profile=experiment_metadata(checkpoint).get("collision_profile", "default"),
+                    contact_cfg=contact_cfg)
     original = cfg.commands["motion"]
     command = DeploymentCommandCfg(**{f.name: getattr(original, f.name) for f in fields(original)},
         init_mode=args.init_mode, noise_scale=args.noise_scale,
-        start_frame=args.start_frame, random_start=args.random_start)
+        start_frame=args.start_frame, random_start=args.random_start,
+        contact_mode=getattr(args, "contact_mode", "original"),
+        contact_off_group=getattr(args, "contact_off_group", None))
     command.history_length = checkpoint["policy_config"]["history_length"]
     command.goal_frames = checkpoint["policy_config"]["goal_frames"]
     for field, key in (("object_reward_cfg", "object_reward"), ("reward_cfg", "robot_reward"),
@@ -362,6 +386,9 @@ def reference_identity(checkpoint, manifest, reference, args):
                     geometry_partition=partitions[0] if partitions else "external",
                     reference_partition=reference_partitions[0] if reference_partitions else "external",
                     visited_in_checkpoint=key in exposure)
+    if checkpoint.get("task", {}).get("contact", {}).get("enabled"):
+        identity.update(contact_mode=getattr(args, "contact_mode", "original"),
+                        contact_off_group=getattr(args, "contact_off_group", None))
     return identity
 
 

@@ -108,6 +108,7 @@ class MixedChairCommand(SittingCommand):
             self.scene_geometry_ids.append(self.geometry_bank.add(asset.key, asset.points, asset.extent))
         task.experiment = self.cfg.experiment
         task.geometry_keys = tuple(self.geometry_bank.keys)
+        task.bind_contact_geometry(self.geometry_bank.keys)
         return task
 
     def __init__(self, cfg, env):
@@ -122,6 +123,7 @@ class MixedChairCommand(SittingCommand):
         # Initial observations may be queried before the first managed reset.
         self.time_steps[:] = self.curriculum.sample_for_envs(torch.arange(self.num_envs, device=self.device))[0]
         self.xi[:, 45] = torch.tensor(self.scene_geometry_ids, device=self.device)[self.env_scene].float()
+        self._initialize_contacts()
 
     def set_reset_frames(self, env_ids, frames):
         frames = torch.as_tensor(frames, device=self.device, dtype=torch.long)
