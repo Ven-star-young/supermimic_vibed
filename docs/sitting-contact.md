@@ -9,6 +9,12 @@
 `--check` 会打印实际生效的配置；CLI的 `--seed`、`--num-envs`、`--iterations` 优先于JSON。
 当前终止阈值以 `termination_cfg` 为准，`reward_cfg.term_height/term_tilt` 是保留的旧兼容字段。
 
+`task.contact_sensor_maxmatch` 控制每个环境内单个接触传感器最多匹配多少接触点，
+接触expert默认512。复杂椅子的多个凸块可能同时接触同一个身体link，原mjlab默认64可能溢出；
+该容量与环境数、`nconmax` 和约束容量是不同设置。`--check`、启动日志和 `experiment.json`
+记录实际生效值。出现 `CONTACT_MATCH` 时提高此项并重启作业，不要关闭overflow检查。
+Warp警告打印的是从0开始的溢出索引，因此提示“increase ... to 64”实际要求容量大于64。
+
 ## 数据和接触定义
 
 使用 `data/splits/sitting_back_references_seed0.json` 中的105条 reference，沿用83条训练、22条测试。

@@ -17,6 +17,7 @@ TASK_CONFIG_FIELDS = (
     "history_weight", "temperature", "history_update", "return_update", "reset_noise",
     "resampling_time_range", "reward_cfg", "object_reward_cfg", "observation_cfg",
     "termination_cfg", "reset_cfg", "physical_cfg", "object_physical_cfg", "episode_length_s",
+    "contact_sensor_maxmatch",
 )
 
 
@@ -47,6 +48,7 @@ def scene_cfg(root, scene, *, cache_dir, num_envs, play=False, seed=0, collision
     if overrides.keys() - set(TASK_CONFIG_FIELDS):
         raise ValueError("Unknown Sitting task configuration fields")
     episode_length = overrides.pop("episode_length_s", cfg.episode_length_s)
+    maxmatch = overrides.pop("contact_sensor_maxmatch", cfg.contact_sensor_maxmatch)
     if not math.isfinite(episode_length) or episode_length <= 0:
         raise ValueError("episode_length_s must be positive")
     command = _configured_value(cfg.commands["motion"], overrides)
@@ -57,6 +59,7 @@ def scene_cfg(root, scene, *, cache_dir, num_envs, play=False, seed=0, collision
     if contact_cfg is not None:
         command.contact_cfg = contact_cfg
     cfg = replace(cfg, commands={"motion": command}, episode_length_s=episode_length,
+                  contact_sensor_maxmatch=maxmatch,
                   scene=replace(cfg.scene, num_envs=num_envs), auto_reset=False, seed=seed)
     from ..g1_tracking.task import validate_env_cfg
     validate_env_cfg(cfg)

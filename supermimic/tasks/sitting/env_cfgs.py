@@ -43,16 +43,22 @@ def _size_contact_buffers(spec, *, sim_cfg, previous=None, epa_horizon_capacity=
 @dataclass(kw_only=True)
 class SittingEnvCfg(ManagerBasedRlEnvCfg):
     epa_horizon_capacity: int = 64
+    contact_sensor_maxmatch: int = 512
 
     def __post_init__(self):
         if not 24 <= self.epa_horizon_capacity <= 256:
             raise ValueError("epa_horizon_capacity must be between 24 and 256")
+        if type(self.contact_sensor_maxmatch) is not int or self.contact_sensor_maxmatch < 1:
+            raise ValueError("contact_sensor_maxmatch must be a positive integer")
         extra = set(self.scene.entities) - {"robot", "chair"}
         if extra:
             raise ValueError(f"Sitting models only robot and chair; unsupported scene entities: {sorted(extra)}")
         command = self.commands["motion"]
         sensors = tuple(sensor for sensor in self.scene.sensors if sensor.name != "chair_contact")
         if command.contact_cfg.enabled:
+            # A single link can touch many chair hulls. This is a per-sensor
+            # matching workspace, separate from the world's contact pool.
+            self.sim = replace(self.sim, contact_sensor_maxmatch=self.contact_sensor_maxmatch)
             robot_spec = self.scene.entities["robot"].spec_fn()
             bodies = tuple(sorted({geom.parent.name for geom in robot_spec.geoms if geom.conaffinity & 2}))
             sensors += (ContactSensorCfg(

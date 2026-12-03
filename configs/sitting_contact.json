@@ -28,6 +28,7 @@
     "logger": "tensorboard"
   },
   "task": {
+    "contact_sensor_maxmatch": 512,
     "history_length": 10,
     "goal_frames": 10,
     "sampling_mode": "adaptive",

@@ -107,6 +107,7 @@ def main(argv=None):
         task = {key: value for key, value in asdict(checked.commands["motion"]).items()
                 if key in TASK_CONFIG_FIELDS or key == "contact_cfg"}
         task["episode_length_s"] = checked.episode_length_s
+        task["contact_sensor_maxmatch"] = checked.sim.contact_sensor_maxmatch
         print(json.dumps({"training": agent | {"num_envs": args.num_envs, "max_iterations": iterations},
                           "task": task}, indent=2))
         print(f"Validated {len(manifest['train'])} training chairs; split={manifest['fingerprint']}")
@@ -133,6 +134,7 @@ def main(argv=None):
             runner.load(args.resume)
         if distributed.primary():
             run_dir.mkdir(parents=True, exist_ok=True)
+            native_cfg = runner.env.unwrapped.cfg
             snapshot = {**manifest, "data_root": os.path.relpath(root, run_dir.resolve())}
             (run_dir / "split.json").write_text(json.dumps(snapshot, indent=2) + "\n")
             (run_dir / "experiment.json").write_text(json.dumps(dict(
@@ -142,10 +144,12 @@ def main(argv=None):
                 collision_profile=args.collision_profile, iterations=iterations, agent=agent,
                 contact=asdict(contact_cfg) if contact_cfg is not None else None,
                 task={**{key: value for key, value in asdict(runner.env.unwrapped.command_manager.get_term("motion").cfg).items()
-                         if key in TASK_CONFIG_FIELDS}, "episode_length_s": runner.env.unwrapped.cfg.episode_length_s},
+                         if key in TASK_CONFIG_FIELDS}, "episode_length_s": native_cfg.episode_length_s,
+                      "contact_sensor_maxmatch": native_cfg.sim.contact_sensor_maxmatch},
                 resume=str(args.resume.resolve()) if args.resume else None), indent=2) + "\n")
             print(f"[sitting] {len(manifest['train'])} training chairs | {args.num_envs} envs/GPU "
-                  f"x {distributed.world_size()} GPUs | logs={run_dir}", flush=True)
+                  f"x {distributed.world_size()} GPUs | contact_sensor_maxmatch={native_cfg.sim.contact_sensor_maxmatch} "
+                  f"| logs={run_dir}", flush=True)
         runner.learn(iterations)
     finally:
         if runner is not None:
