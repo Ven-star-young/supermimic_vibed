@@ -117,13 +117,15 @@ class OpenDoorStudentPolicy(_BasePolicy):
 
     def __init__(self, history_length: int = HISTORY_LENGTH, goal_frames: int = HISTORY_LENGTH,
                  *, use_tactile: bool = True, tactile_include_valid: bool = True,
-                 use_depth: bool = False):
+                 use_depth: bool = False, mask_door_goal: bool = False):
         if history_length != HISTORY_LENGTH:
             raise ValueError("The first OpenDoor student contract requires history_length=10")
         if not isinstance(use_tactile, bool):
             raise ValueError("use_tactile must be boolean")
         if not isinstance(use_depth, bool):
             raise ValueError("use_depth must be boolean")
+        if not isinstance(mask_door_goal, bool):
+            raise ValueError("mask_door_goal must be boolean")
         super().__init__(
             obs_dim=PROPRIO_DIM,
             goal_dim=75 * goal_frames,
@@ -132,6 +134,7 @@ class OpenDoorStudentPolicy(_BasePolicy):
         )
         self.use_tactile = use_tactile
         self.use_depth = use_depth
+        self.mask_door_goal = mask_door_goal
         self.goal_initialized_from_teacher = False
         self.tactile_encoder = (TactileEncoder(history_length, include_valid=tactile_include_valid)
                                 if use_tactile else None)
@@ -151,6 +154,17 @@ class OpenDoorStudentPolicy(_BasePolicy):
             target.load_state_dict(source.state_dict())
         self.goal_initialized_from_teacher = True
 
+    def _student_goal(self, goal):
+        if not self.mask_door_goal:
+            return goal
+        masked = goal.clone().reshape(*goal.shape[:-1], -1, 75)
+        masked[..., -2:] = 0
+        return masked.reshape_as(goal)
+
+    @torch.no_grad()
+    def update_normalizers(self, history, goal):
+        super().update_normalizers(history, self._student_goal(goal))
+
     def forward(self, proprio_history: torch.Tensor, goal: torch.Tensor,
                 tactile_history: torch.Tensor | None = None, tactile_valid: torch.Tensor | None = None,
                 *, depth: torch.Tensor | None = None):
@@ -164,7 +178,7 @@ class OpenDoorStudentPolicy(_BasePolicy):
             raise ValueError(
                 f"Expected goal [B,{self.goal_norm.mean.numel()}], got {tuple(goal.shape)}"
             )
-        goal_latent = torch.tanh(run_mlp(self.enc, self.goal_norm(goal)))
+        goal_latent = torch.tanh(run_mlp(self.enc, self.goal_norm(self._student_goal(goal))))
         proprio = self.obs_norm(history).flatten(-2)
         features = [goal_latent, proprio]
         if self.use_tactile:
@@ -239,8 +253,29 @@ def load_open_door_student(checkpoint: dict[str, Any],
     use_tactile = saved.get("use_tactile", True)
     use_depth = saved.get("use_depth", False)
     include_valid = saved.get("tactile_include_valid", True)
-    if any(type(flag) is not bool for flag in (use_tactile, use_depth, include_valid)):
+    mask_door_goal = saved.get("mask_door_goal", False)
+    if any(type(flag) is not bool for flag in (use_tactile, use_depth, include_valid, mask_door_goal)):
         raise ValueError("Student modality settings must be boolean")
+    if use_tactile:
+        names = saved.get("tactile_geom_names")
+        if names is not None and (
+                not isinstance(names, (list, tuple)) or not names
+                or any(not isinstance(name, str) or not name or name != name.strip()
+                       or "/" in name or "\\" in name for name in names)
+                or len(set(names)) != len(names)):
+            raise ValueError("Invalid student tactile_geom_names")
+        expected_targets = tuple("door/" + name for name in names) if names is not None else ("door/door_panel",)
+        tactile_metadata = checkpoint.get("tactile_metadata", {})
+        targets = tactile_metadata.get("target_geoms")
+        if targets is None:
+            actual_targets = (tactile_metadata.get("target_geom"),)
+        else:
+            if (not isinstance(targets, (list, tuple)) or len(targets) < 2
+                    or tactile_metadata.get("target_geom") is not None):
+                raise ValueError("Multi-surface tactile metadata needs target_geoms and target_geom=None")
+            actual_targets = tuple(targets)
+        if actual_targets != expected_targets:
+            raise ValueError("Student tactile config and saved target surfaces disagree")
     kind = ("open_door_tactile_depth_student" if use_tactile else "open_door_depth_student") if use_depth else (
         "open_door_tactile_student" if use_tactile else "open_door_proprio_student")
     counts_only = use_tactile and not include_valid
@@ -249,6 +284,8 @@ def load_open_door_student(checkpoint: dict[str, Any],
                 "tactile_latent_dim": 64 if use_tactile else 0, "action_dim": 29,
                 "history_order": "oldest_to_newest",
                 "tactile_units": "uint8_counts" if use_tactile else None}
+    if mask_door_goal:
+        expected["mask_door_goal"] = True
     if counts_only:
         expected["tactile_include_valid"] = False
     if use_depth:
@@ -264,7 +301,110 @@ def load_open_door_student(checkpoint: dict[str, Any],
             or checkpoint.get("policy_config") != expected):
         raise ValueError("Unsupported OpenDoor student input schema or modality configuration")
     policy = OpenDoorStudentPolicy(use_tactile=use_tactile, use_depth=use_depth,
-                                   tactile_include_valid=include_valid).to(device)
+                                   tactile_include_valid=include_valid,
+                                   mask_door_goal=mask_door_goal).to(device)
     policy.load_state_dict(checkpoint["student"], strict=True)
     policy.goal_initialized_from_teacher = checkpoint.get("goal_encoder", {}).get("initialized_from_teacher", False)
     return policy.eval().requires_grad_(False)
+
+
+def make_evaluation_runner(native, checkpoint, device, condition="on", delay_steps=5, shuffle_seed=0):
+    """Adapt depth students to the shared teacher sweep, with causal tactile histories.
+
+    Depth is one current frame. Tactile corruption happens before appending each
+    channel frame to its ten-step history; delay has zero-valued cold starts.
+    Call ``runner.reset(env_ids)`` after simulator resets (a decrease in the
+    native episode counter is also detected). Repeated inference at one control
+    step never appends a second frame. No global precision settings are changed.
+    """
+    from ...camera import depth_observation
+
+    if condition not in ("on", "zero", "delay", "shuffle"):
+        raise ValueError("Tactile condition must be on, zero, delay or shuffle")
+    if type(delay_steps) is not int or delay_steps < 1:
+        raise ValueError("delay_steps must be a positive integer")
+    if type(shuffle_seed) is not int or not 0 <= shuffle_seed < 2**32:
+        raise ValueError("shuffle_seed must be an integer in [0, 2**32)")
+    policy = load_open_door_student(checkpoint, device=device)
+    saved = checkpoint["config"]
+    if not policy.use_depth:
+        raise ValueError("Door modality evaluation requires depth for both students")
+    if not policy.use_tactile and condition != "on":
+        raise ValueError("A depth-only student has no tactile channels to corrupt")
+    if policy.use_tactile and policy.tactile_encoder.include_valid:
+        raise ValueError("Door modality evaluation requires counts-only tactile students")
+    sensor = native.scene["tactile"] if policy.use_tactile else None
+    if sensor is not None:
+        source = checkpoint.get("tactile_metadata", {})
+        for key in ("layout", "geometry_sha256", "channel_abi_sha256", "target_geom", "target_geoms",
+                    "query_scope", "counts_response"):
+            saved_value, actual_value = source.get(key), sensor.metadata.get(key)
+            if key == "target_geoms":
+                saved_value = tuple(saved_value) if saved_value is not None else None
+                actual_value = tuple(actual_value) if actual_value is not None else None
+            if saved_value != actual_value:
+                raise ValueError(f"Student tactile sensor differs from checkpoint: {key}")
+
+    class Runner:
+        def __init__(self):
+            self.history = TactileHistory(native.num_envs, device=device) if sensor is not None else None
+            self.permutation = torch.randperm(TACTILE_CHANNELS, generator=torch.Generator().manual_seed(shuffle_seed)).to(device)
+            self.pending = torch.ones(native.num_envs, dtype=torch.bool, device=device)
+            self.delay_counts = torch.zeros((native.num_envs, delay_steps + 1, TACTILE_CHANNELS),
+                                            dtype=torch.uint8, device=device)
+            self.delay_valid = torch.zeros_like(self.delay_counts, dtype=torch.bool)
+            self.last_step = None
+            self.last_episode = None
+
+        def reset(self, env_ids=None):
+            if env_ids is None:
+                self.pending.fill_(True)
+                self.delay_counts.zero_()
+                self.delay_valid.zero_()
+                self.last_step = self.last_episode = None
+            else:
+                self.pending[env_ids] = True
+                self.delay_counts[env_ids] = 0
+                self.delay_valid[env_ids] = False
+            if self.history is not None:
+                self.history.reset(env_ids)
+
+        @torch.no_grad()
+        def inference(self, observations):
+            proprio = split_open_door_history(observations["policy_history"],
+                expert_observation_dim=saved.get("expert_observation_dim", OBS_DIM))
+            counts = valid = None
+            if self.history is not None:
+                step = int(native.common_step_counter)
+                episode = native.episode_length_buf
+                if self.last_step is not None and step < self.last_step:
+                    self.reset()
+                if self.last_episode is not None:
+                    self.reset((episode < self.last_episode).nonzero(as_tuple=False).flatten())
+                sensor.update(0.)
+                raw = sensor.data
+                raw_counts = raw.channel_counts.masked_fill(~raw.channel_valid, 0)
+                if step != self.last_step:
+                    self.delay_counts[:, :-1] = self.delay_counts[:, 1:].clone()
+                    self.delay_valid[:, :-1] = self.delay_valid[:, 1:].clone()
+                    self.delay_counts[:, -1] = raw_counts
+                    self.delay_valid[:, -1] = raw.channel_valid
+                else:
+                    self.delay_counts[self.pending, -1] = raw_counts[self.pending]
+                    self.delay_valid[self.pending, -1] = raw.channel_valid[self.pending]
+                counts, valid = raw_counts, raw.channel_valid
+                if condition == "zero":
+                    counts = torch.zeros_like(counts)
+                elif condition == "delay":
+                    counts, valid = self.delay_counts[:, 0], self.delay_valid[:, 0]
+                elif condition == "shuffle":
+                    counts, valid = counts[:, self.permutation], valid[:, self.permutation]
+                counts, valid = self.history.update(counts, valid, step)
+                self.pending.zero_()
+                self.last_step, self.last_episode = step, episode.clone()
+            return policy(proprio, observations["goal"], counts, valid, depth=depth_observation(native))
+
+        def get_inference_policy(self, device=None):
+            return self.inference
+
+    return Runner(), policy

@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "reference": "data/motions/kimodo_back_door_cycle/kimodo_back_door_cycle.npz",
+  "teacher": "logs/Supercomputer/back_open_door/2026-11-24_14-19-37_back_door_cycle/model_10000.pt",
+  "selection_source": "/media/frank/Lexar/supermimic_vibed/results/open_door_depth_touch_20261207/selection.json",
+  "train_seeds": [
+    0
+  ],
+  "runs": [
+    {
+      "name": "D_s0",
+      "modality": "D",
+      "seed": 0,
+      "goal_mode": "full",
+      "checkpoints": [
+        "logs/Supercomputer/back_open_door/open_door_dagger_kimodo_depth_rand_teacher_10000/slurm-615767/model_15.pt"
+      ]
+    },
+    {
+      "name": "DT_s0",
+      "modality": "DT",
+      "seed": 0,
+      "goal_mode": "full",
+      "checkpoints": [
+        "logs/Supercomputer/back_open_door/open_door_dagger_kimodo_depth_tactile_rand_teacher_10000/slurm-615768/model_15.pt"
+      ]
+    }
+  ],
+  "initialization": {
+    "start_times_s": [
+      0.0,
+      4.0,
+      8.0,
+      9.0
+    ],
+    "id_half_width_m": [
+      0.05,
+      0.05
+    ],
+    "ood_half_width_m": [
+      0.1,
+      0.1
+    ],
+    "samples_per_regime": 64,
+    "seed": 20261208,
+    "id_yaw_half_width_rad": 0.2,
+    "ood_yaw_half_width_rad": 0.4
+  },
+  "tactile": {
+    "delay_steps": 5,
+    "shuffle_seed": 20261209
+  }
+}

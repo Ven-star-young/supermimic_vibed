@@ -31,7 +31,7 @@ from supermimic.distillation.open_door.models import (
 from supermimic.camera import configure_depth_camera, depth_observation
 from supermimic.rl.runner import SuperMimicRunner
 from supermimic.scripts import play_policy
-from supermimic.scripts.evaluate import _policy_config, _restore_open_door_config
+from supermimic.scripts.evaluate import _policy_config, _restore_open_door_config, _sha256
 from supermimic.tactile import G1TactileSensorCfg
 
 
@@ -70,7 +70,90 @@ def build_parser():
     parser.add_argument("--paused", action="store_true", help="Open at the initial state; press Play to start")
     parser.add_argument("--camera-view", action="store_true",
                         help="Register the shared HDMI camera and show its live RGB/depth feeds")
+    parser.add_argument("--door-protocol", type=Path, help="Saved initialization protocol.json to replay")
+    parser.add_argument("--door-scenario", help="Exact initialization scenario name from that protocol")
+    parser.add_argument("--door-policy", choices=("D", "DT", "teacher"), default="D",
+                        help="Frozen policy to replay with --door-protocol (default: D)")
     return parser
+
+
+def door_playback_case(args):
+    """Resolve a saved scene and selected policy without regenerating its samples."""
+    if args.door_protocol is None:
+        if args.door_scenario is not None:
+            raise ValueError("--door-scenario requires --door-protocol")
+        return None
+    if not args.door_scenario:
+        raise ValueError("--door-protocol requires an exact --door-scenario")
+    if any(getattr(args, key) is not None for key in ("layout", "counts_full_scale_mm", "counts_exponent")):
+        raise ValueError("Protocol playback uses the saved tactile sensor mapping")
+    spec = json.loads(args.door_protocol.expanduser().read_text())
+    candidates = [row for row in spec["scenarios"]["initialization"] if row["name"] == args.door_scenario]
+    if len(candidates) != 1:
+        raise ValueError(f"Expected one saved scenario named {args.door_scenario}")
+    row = candidates[0]
+    if row["perturbation"]:
+        raise ValueError("This viewer replays initialization offsets, not in-episode interventions")
+    if args.door_policy == "teacher":
+        path, digest = Path(spec["teacher"]), spec["teacher_sha256"]
+    else:
+        runs = [run for run in spec["runs"] if run["modality"] == args.door_policy]
+        if len(runs) != 1 or len(runs[0]["checkpoints"]) != 1:
+            raise ValueError("Playback requires one frozen checkpoint for the selected modality")
+        path = Path(runs[0]["checkpoints"][0])
+        source = Path(spec["selection_source"])
+        if _sha256(source) != spec["selection_sha256"]:
+            raise ValueError("Frozen selection file changed")
+        selected = next(item for item in json.loads(source.read_text())["selected"]
+                        if item["run_name"] == runs[0]["name"])
+        if path.resolve() != Path(selected["checkpoint"]).resolve():
+            raise ValueError("Protocol and selection disagree about the policy")
+        digest = selected["checkpoint_sha256"]
+    if _sha256(path) != digest:
+        raise ValueError("Frozen checkpoint bytes changed")
+    reference = Path(spec["reference"])
+    if _sha256(reference) != spec["reference_sha256"] or _sha256(reference.with_suffix(".xml")) != spec["door_xml_sha256"]:
+        raise ValueError("Reference or door asset differs from the evaluated files")
+    if args.checkpoint is not None and args.checkpoint.expanduser().resolve() != path.resolve():
+        raise ValueError("--checkpoint conflicts with the selected protocol policy")
+    if args.reference is not None and args.reference.expanduser().resolve() != reference.resolve():
+        raise ValueError("--reference conflicts with the protocol")
+    args.checkpoint, args.reference = path, reference
+    args.task = "open_door_side" if spec["task"] == "g1_open_door_side" else "open_door"
+    args.seed = 0  # Same deterministic play initialization as the evaluation.
+    return row
+
+
+def install_door_playback_reset(native, scenario):
+    """Replay the same initial frame/XY/yaw on the first reset and every loop."""
+    from supermimic.rotations import mat_to_quat, so3_exp
+
+    command = native.command_manager.get_term("motion")
+    frame = scenario["initial_frame"]
+    if not int(command.motion.clip_start[0]) <= frame < int(command.motion.clip_end[0]):
+        raise ValueError("Playback frame is outside the selected reference")
+    offset = torch.tensor(scenario["initial_offset_world_m"], device=native.device)
+    yaw = float(scenario.get("initial_yaw_offset_rad", 0.))
+    if (offset.shape != (3,) or not bool(torch.isfinite(offset).all()) or offset[2] != 0
+            or not np.isfinite(yaw) or abs(yaw) > np.pi):
+        raise ValueError("Invalid saved XY/yaw initialization")
+    original_reset = command.reset_reference
+
+    def reset_reference(env_ids):
+        command.curriculum.reset(env_ids, torch.full_like(env_ids, frame))
+        original_reset(env_ids)
+        position, rotation, velocity, omega, *_ = command.motion.ref_state(command.time_steps[env_ids])
+        if yaw:
+            angle = torch.zeros(len(env_ids), 3, device=native.device)
+            angle[:, 2] = yaw
+            rotation = so3_exp(angle) @ rotation
+        pose = torch.cat((position + offset + native.scene.env_origins[env_ids], mat_to_quat(rotation)), -1)
+        command.robot.write_root_link_pose_to_sim(pose, env_ids=env_ids)
+        if yaw:
+            command.robot.write_root_link_velocity_to_sim(torch.cat((velocity, omega), -1), env_ids=env_ids)
+
+    command.reset_reference = reset_reference
+    native.door_playback_scenario = scenario
 
 
 def load_deployment(args):
@@ -79,6 +162,7 @@ def load_deployment(args):
     Tactile student inference owns history; call its ``reset()`` after resetting
     the environment. The viewer invokes this callback automatically.
     """
+    scenario = door_playback_case(args)
     if args.task != "sitting" and (args.split or args.data_root or args.partition != "all" or args.index):
         raise ValueError("--split/--data-root/--partition/--index are Sitting options; use --reference for a door motion")
     default_checkpoint, task_id, default_reference = PRESETS[args.task]
@@ -88,11 +172,13 @@ def load_deployment(args):
     student = kind in ("open_door_tactile_student", "open_door_proprio_student",
                        "open_door_depth_student", "open_door_tactile_depth_student")
     use_depth = False
+    policy_geom_names = None
     expert_tactile = None if student else checkpoint.get("task", {}).get("tactile")
     if student:
         if args.task == "sitting":
             raise ValueError("OpenDoor students require --task open_door or open_door_side")
         saved = checkpoint["config"]
+        policy_geom_names = saved.get("tactile_geom_names")
         policy = load_open_door_student(checkpoint)
         use_tactile, use_depth = policy.use_tactile, policy.use_depth
         response_cfg = G1TactileSensorCfg(name="tactile", layout=saved["tactile_layout"],
@@ -152,6 +238,11 @@ def load_deployment(args):
         for field in ("history_length", "goal_frames"):
             setattr(command, field, _policy_config(checkpoint)[field])
         train_cfg = asdict(load_rl_cfg(task_id))
+        if scenario is not None:
+            from motion_data import load_motion
+            clip = load_motion(reference)
+            cfg.episode_length_s = max(cfg.episode_length_s, (len(clip["root_pos"]) - 1) / float(clip["fps"]) + 1)
+            cfg.events["door_physics"].params["physics"] = {key: [value] for key, value in scenario["physics"].items()}
     cfg.scene.num_envs, cfg.auto_reset, cfg.seed = 1, False, args.seed
     if use_depth or args.camera_view:
         cfg = configure_depth_camera(cfg, rgb=args.camera_view)
@@ -161,8 +252,29 @@ def load_deployment(args):
             sensor.contact_distance_m = response_cfg.contact_distance_m
             sensor.counts_full_scale_depth_m = response_cfg.counts_full_scale_depth_m
             sensor.counts_exponent = response_cfg.counts_exponent
+            if args.task != "sitting" and policy_geom_names is not None:
+                sensor.geom_name = None
+                sensor.geom_names = tuple(policy_geom_names)
+    display_sensor_name = "tactile"
+    if args.task != "sitting":
+        import mujoco
+        asset = mujoco.MjSpec.from_file(str(reference.with_suffix(".xml")))
+        available = {geom.name for geom in asset.geoms}
+        targets = tuple(name for name in ("door_panel", "door_wall_latch", "door_wall_hinge") if name in available)
+        sensor_cfg = next(sensor for sensor in cfg.scene.sensors if sensor.name == "tactile")
+        policy_targets = sensor_cfg.geom_names or (sensor_cfg.geom_name,)
+        if len(targets) > 1 and tuple(policy_targets) != targets:
+            # The environment display must not silently alter an old policy's
+            # training-time observation. Both sensors use identical skin points.
+            display_sensor_name = "tactile_environment"
+            cfg.scene.sensors += (replace(sensor_cfg, name=display_sensor_name,
+                                          geom_name=None, geom_names=targets),)
     native = ManagerBasedRlEnv(cfg, device=args.device)
+    native.tactile_display_sensor_name = display_sensor_name
     try:
+        if scenario is not None:
+            install_door_playback_reset(native, scenario)
+            torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = False
         env = RslRlVecEnvWrapper(native)
         if student:
             from supermimic.rl import models as rl_models
@@ -175,6 +287,8 @@ def load_deployment(args):
                         "signed_distance_convention"):
                 if sensor.metadata[key] != metadata[key]:
                     raise ValueError(f"Student tactile metadata mismatch: {key}")
+            if sensor.metadata.get("target_geoms") != metadata.get("target_geoms"):
+                raise ValueError("Student tactile target surfaces differ from checkpoint")
             if response_cfg.layout == metadata["layout"] and sensor.metadata["geometry_sha256"] != metadata["geometry_sha256"]:
                 raise ValueError("Student tactile point geometry differs from the saved layout")
             for key in ("units", "distance", "formula", "channel_pooling", "invalid_counts"):
@@ -204,6 +318,9 @@ def load_deployment(args):
             play_policy.load_actor(runner, checkpoint, manifest)
         else:
             runner.load(str(checkpoint_path), load_cfg={"actor": True}, map_location=args.device)
+        if scenario is not None:
+            from supermimic.rl import models as rl_models
+            rl_models.AMP_DTYPE = None
         runner.pi.eval().requires_grad_(False)
         assert runner.wm is runner.critic is runner.buffer is None
         return env, runner.pi, runner.get_inference_policy(), checkpoint_path, reference
@@ -298,18 +415,36 @@ class TactileViewer(ViserPlayViewer):
         self._is_paused, self._restart_at, self._episode = paused, None, 1
         self._mapping_locked = mapping_locked
         self._tactile_diagnostic_only = tactile_diagnostic_only
+        native = self.env.unwrapped
+        display_name = getattr(native, "tactile_display_sensor_name", "tactile")
+        policy_sensor = native.scene["tactile"]
+        policy_targets = policy_sensor.metadata.get("target_geoms") or [policy_sensor.metadata["target_geom"]]
+        self._policy_touch_description = ("None (diagnostic display only)" if tactile_diagnostic_only else
+                                          ", ".join(policy_targets))
+        self._touch_sources = ({"Environment: door + walls (diagnostic)": display_name,
+                                "Checkpoint sensor": "tactile"} if display_name != "tactile" else
+                               {"Checkpoint sensor": "tactile"})
         abi = ROOT / "supermimic/assets/g1/tactile/upper-body-channel-layout.json"
         self.zones = json.loads(abi.read_text())["zones"]
 
     def setup(self):
         super().setup()
         gui = self._server.gui
-        tactile_cfg = self.env.unwrapped.scene["tactile"].cfg
+        tactile_cfg = self.env.unwrapped.scene[next(iter(self._touch_sources.values()))].cfg
         # Keep tactile output above the stock tabs, visible alongside playback controls.
         with gui.add_folder("G1 Tactile (diagnostic only)" if self._tactile_diagnostic_only else "G1 Tactile", order=-1):
             if self._tactile_diagnostic_only:
                 gui.add_markdown("Tactile values are displayed for diagnostics and are not policy inputs.")
             self._summary = gui.add_markdown("")
+            gui.add_markdown("**Policy tactile input:** " + html.escape(self._policy_touch_description))
+            self._touch_source = gui.add_dropdown("Touch display", tuple(self._touch_sources))
+            self._touch_source.on_update(lambda _: self.request_action("CUSTOM", "tactile_redraw"))
+            scenario = getattr(self.env.unwrapped, "door_playback_scenario", None)
+            if scenario is not None:
+                dx, dy, _ = scenario["initial_offset_world_m"]
+                yaw = np.degrees(scenario.get("initial_yaw_offset_rad", 0.))
+                gui.add_markdown(f"**Scenario:** {html.escape(scenario['name'])}\n\n"
+                                 f"Start: {scenario['start_time_s']:g} s · XY: ({dx*100:.2f}, {dy*100:.2f}) cm · yaw: {yaw:.2f}°")
             playback = gui.add_button_group("Playback", ("Play / Pause", "Step", "Reset"))
 
             @playback.on_click
@@ -410,7 +545,7 @@ class TactileViewer(ViserPlayViewer):
 
     def _update_tactile(self):
         native = self.env.unwrapped
-        sensor = native.scene["tactile"]
+        sensor = native.scene[self._touch_sources[self._touch_source.value]]
         # UI callbacks only request a redraw. Apply mapping edits on this main thread.
         full_scale_mm, exponent = self._full_scale.value, self._exponent.value
         valid_mapping = True
@@ -426,6 +561,7 @@ class TactileViewer(ViserPlayViewer):
                 sensor.cfg.counts_full_scale_depth_m = response_cfg.counts_full_scale_depth_m
                 sensor.cfg.counts_exponent = response_cfg.counts_exponent
         self._counts_description.content = (
+            "**Displayed surfaces:** " + html.escape(", ".join(sensor.metadata.get("target_geoms") or [sensor.metadata["target_geom"]])) + "\n\n" +
             f"**Synthetic counts / uncalibrated** · Full-scale depth **{full_scale_mm:g} mm** · "
             f"Exponent **{exponent:g}**\n\n"
             "Smaller full-scale depth raises sensitivity. Color scale stays at 0–255."

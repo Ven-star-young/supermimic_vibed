@@ -1,5 +1,8 @@
 # OpenDoor：背部开门轨迹跟踪
 
+最新超算 teacher 的 depth / depth+tactile 配对评测、严格 OOD 场景、触觉消融和
+development/holdout 选模见 [配对评测工具](open-door-evaluation.md)。
+
 任务 ID 为 `Mjlab-SuperMimic-OpenDoor-Unitree-G1`。使用同一套 Tracking/Sitting
 Runner、Replay、PD 控制和 reference clock；网络复用 Tracking 的 MLP，分别训练参数。
 控制 50 Hz、物理 200 Hz、10 帧历史、10 帧未来目标。门是被动铰链，没有 actuator。

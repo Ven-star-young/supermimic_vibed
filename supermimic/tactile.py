@@ -33,6 +33,7 @@ class _PointData:
     nearest: wp.array2d(dtype=wp.vec3)
     normal: wp.array2d(dtype=wp.vec3)
     face: wp.array2d(dtype=int)
+    target_geom: wp.array2d(dtype=int)
 
 
 @wp.func
@@ -113,8 +114,8 @@ def _query_surface(
     mesh_ids: wp.array(dtype=wp.uint64),
     mesh_signed: wp.array(dtype=bool),
     mesh_radius: wp.array(dtype=float),
-    geom_id: int,
-    geom_type: int,
+    geom_ids: wp.array(dtype=int),
+    geom_types: wp.array(dtype=int),
     threshold: float,
     out: _PointData,
 ):
@@ -123,56 +124,66 @@ def _query_surface(
     point_w = body_pos[world, body] + body_mat[world, body] * local_points[index]
     out.positions[world, index] = point_w
     out.normals[world, index] = body_mat[world, body] * local_normals[index]
-    rotation = geom_mat[world, geom_id]
-    origin = geom_pos[world, geom_id]
-    point = wp.transpose(rotation) * (point_w - origin)
-    closest = point
-    normal = wp.vec3(0.0)
-    face = int(-1)
-    valid = False
-    signed_valid = False
-    inside = False
-    finite = wp.isfinite(point[0]) and wp.isfinite(point[1]) and wp.isfinite(point[2])
-    if finite and geom_type == 7:  # mesh: per-world ids include disabled variant slots (-1)
-        mesh_index = geom_dataid[world % geom_dataid.shape[0], geom_id]
-        if mesh_index >= 0:
-            mesh = mesh_ids[mesh_index]
-            # A conservative radius enclosing every triangle; no distance clipping.
-            radius = wp.length(point) + mesh_radius[mesh_index] + 1.0
-            signed_valid = mesh_signed[mesh_index]
-            if signed_valid:
-                query = wp.mesh_query_point_sign_parity(mesh, point, radius, 3)
-            else:
-                query = wp.mesh_query_point_no_sign(mesh, point, radius)
-            if query.result:
-                valid = True
-                face = query.face
-                closest = wp.mesh_eval_position(mesh, face, query.u, query.v)
-                v0 = wp.mesh_get_point(mesh, wp.mesh_get_index(mesh, face * 3))
-                v1 = wp.mesh_get_point(mesh, wp.mesh_get_index(mesh, face * 3 + 1))
-                v2 = wp.mesh_get_point(mesh, wp.mesh_get_index(mesh, face * 3 + 2))
-                normal = wp.normalize(wp.cross(v1 - v0, v2 - v0))
-                # Match the original near-zero surface convention.
-                inside = signed_valid and query.sign < 0.0 and wp.length(point - closest) > 1.0e-8
-    elif finite:
-        closest, normal, inside = _primitive_surface(
-            geom_type, point, geom_size[world % geom_size.shape[0], geom_id])
-        valid = True
-        signed_valid = geom_type != 0
-        inside = inside and wp.length(point - closest) > 1.0e-8
-    gap = wp.length(point - closest)
-    near = valid and gap <= threshold
-    out.distance[world, index] = wp.where(valid, gap, wp.inf)
-    signed_gap = wp.where(inside, -gap, gap)
-    out.signed_distance[world, index] = wp.where(valid and signed_valid, signed_gap, wp.nan)
-    out.signed_valid[world, index] = valid and signed_valid
-    out.inside[world, index] = inside
-    out.near[world, index] = near
-    out.contact[world, index] = inside or near
-    out.valid[world, index] = valid
-    out.nearest[world, index] = wp.where(valid, origin + rotation * closest, wp.vec3(wp.nan))
-    out.normal[world, index] = rotation * normal
-    out.face[world, index] = face
+    best_distance = float(wp.inf)
+    for target in range(geom_ids.shape[0]):
+        geom_id = geom_ids[target]
+        geom_type = geom_types[target]
+        rotation = geom_mat[world, geom_id]
+        origin = geom_pos[world, geom_id]
+        point = wp.transpose(rotation) * (point_w - origin)
+        closest = point
+        normal = wp.vec3(0.0)
+        face = int(-1)
+        valid = False
+        signed_valid = False
+        inside = False
+        finite = wp.isfinite(point[0]) and wp.isfinite(point[1]) and wp.isfinite(point[2])
+        if finite and geom_type == 7:  # mesh: per-world ids include disabled variant slots (-1)
+            mesh_index = geom_dataid[world % geom_dataid.shape[0], geom_id]
+            if mesh_index >= 0:
+                mesh = mesh_ids[mesh_index]
+                # A conservative radius enclosing every triangle; no distance clipping.
+                radius = wp.length(point) + mesh_radius[mesh_index] + 1.0
+                signed_valid = mesh_signed[mesh_index]
+                if signed_valid:
+                    query = wp.mesh_query_point_sign_parity(mesh, point, radius, 3)
+                else:
+                    query = wp.mesh_query_point_no_sign(mesh, point, radius)
+                if query.result:
+                    valid = True
+                    face = query.face
+                    closest = wp.mesh_eval_position(mesh, face, query.u, query.v)
+                    v0 = wp.mesh_get_point(mesh, wp.mesh_get_index(mesh, face * 3))
+                    v1 = wp.mesh_get_point(mesh, wp.mesh_get_index(mesh, face * 3 + 1))
+                    v2 = wp.mesh_get_point(mesh, wp.mesh_get_index(mesh, face * 3 + 2))
+                    normal = wp.normalize(wp.cross(v1 - v0, v2 - v0))
+                    # Match the original near-zero surface convention.
+                    inside = signed_valid and query.sign < 0.0 and wp.length(point - closest) > 1.0e-8
+        elif finite:
+            closest, normal, inside = _primitive_surface(
+                geom_type, point, geom_size[world % geom_size.shape[0], geom_id])
+            valid = True
+            signed_valid = geom_type != 0
+            inside = inside and wp.length(point - closest) > 1.0e-8
+        gap = wp.length(point - closest)
+        signed_gap = wp.where(inside, -gap, gap)
+        effective_distance = wp.where(valid, signed_gap, wp.inf)
+        # Select once per skin point, before the original channel pooling.
+        # Keep the first target on ties and preserve single-target invalid values.
+        if target == 0 or (valid and effective_distance < best_distance):
+            best_distance = effective_distance
+            near = valid and gap <= threshold
+            out.distance[world, index] = wp.where(valid, gap, wp.inf)
+            out.signed_distance[world, index] = wp.where(valid and signed_valid, signed_gap, wp.nan)
+            out.signed_valid[world, index] = valid and signed_valid
+            out.inside[world, index] = inside
+            out.near[world, index] = near
+            out.contact[world, index] = inside or near
+            out.valid[world, index] = valid
+            out.nearest[world, index] = wp.where(valid, origin + rotation * closest, wp.vec3(wp.nan))
+            out.normal[world, index] = rotation * normal
+            out.face[world, index] = face
+            out.target_geom[world, index] = wp.where(valid, geom_id, -1)
 
 
 @dataclass
@@ -198,6 +209,7 @@ class G1TactileData:
     compression_depth_m: torch.Tensor
     point_counts: torch.Tensor
     channel_counts: torch.Tensor
+    point_target_geom_id: torch.Tensor | None = None
 
 
 @dataclass
@@ -209,8 +221,16 @@ class G1TactileSensorCfg(SensorCfg):
     geom_name: str | None = None
     counts_full_scale_depth_m: float = 0.010
     counts_exponent: float = 1.0
+    geom_names: tuple[str, ...] = ()
 
     def __post_init__(self):
+        if self.geom_name is not None and self.geom_names:
+            raise ValueError("geom_name and geom_names are mutually exclusive")
+        if not isinstance(self.geom_names, (tuple, list)) or any(
+                not isinstance(name, str) or not name.strip() for name in self.geom_names):
+            raise ValueError("geom_names must contain non-empty relative geom names")
+        if len(set(self.geom_names)) != len(self.geom_names):
+            raise ValueError("geom_names must not contain duplicate names")
         if not math.isfinite(self.contact_distance_m) or self.contact_distance_m < 0:
             raise ValueError("contact_distance_m must be finite and non-negative")
         if self.robot_entity == self.target_entity:
@@ -246,7 +266,15 @@ class G1TactileSensor(Sensor[G1TactileData]):
     def initialize(self, mj_model, model, data, device):
         self._model, self._data, self._device = model.struct, data.struct, device
         prefix = self.cfg.target_entity + "/"
-        if self.cfg.geom_name is not None:
+        if self.cfg.geom_names:
+            candidates = []
+            for relative_name in self.cfg.geom_names:
+                name = prefix + relative_name
+                index = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_GEOM, name)
+                if index < 0:
+                    raise ValueError(f"Missing tactile target geom {name!r}")
+                candidates.append(index)
+        elif self.cfg.geom_name is not None:
             name = prefix + self.cfg.geom_name
             candidates = [i for i in range(mj_model.ngeom) if mj_model.geom(i).name == name]
         else:
@@ -254,12 +282,15 @@ class G1TactileSensor(Sensor[G1TactileData]):
             visual = [i for i in geoms if mj_model.geom_type[i] == mujoco.mjtGeom.mjGEOM_MESH
                       and not (mj_model.geom_contype[i] or mj_model.geom_conaffinity[i])]
             candidates = visual or [i for i in geoms if mj_model.geom_contype[i] or mj_model.geom_conaffinity[i]]
-        if len(candidates) != 1:
+        if not self.cfg.geom_names and len(candidates) != 1:
             names = [mj_model.geom(i).name for i in candidates]
             raise ValueError(f"Tactile needs one object surface; select geom_name explicitly: {names}")
         self._geom_id = candidates[0]
-        self._geom_type = int(mj_model.geom_type[self._geom_id])
-        if self._geom_type not in (0, 2, 3, 5, 6, 7):
+        geom_types = [int(mj_model.geom_type[index]) for index in candidates]
+        self._geom_ids = wp.array(candidates, dtype=int, device=device)
+        self._geom_types = wp.array(geom_types, dtype=int, device=device)
+        self._multiple_targets = len(candidates) > 1
+        if any(kind not in (0, 2, 3, 5, 6, 7) for kind in geom_types):
             raise ValueError("Tactile supports original meshes, planes, spheres, capsules, cylinders and boxes")
         body_ids = []
         for link in self.layout.link_names:
@@ -275,8 +306,10 @@ class G1TactileSensor(Sensor[G1TactileData]):
         signed = np.zeros(mj_model.nmesh, dtype=bool)
         radii = np.zeros(mj_model.nmesh, dtype=np.float32)
         self._meshes = []
-        if self._geom_type == mujoco.mjtGeom.mjGEOM_MESH:
-            selected = np.unique(self._model.geom_dataid.numpy()[:, self._geom_id])
+        mesh_geoms = [index for index, kind in zip(candidates, geom_types)
+                      if kind == mujoco.mjtGeom.mjGEOM_MESH]
+        if mesh_geoms:
+            selected = np.unique(self._model.geom_dataid.numpy()[:, mesh_geoms])
             for mesh_index in selected[selected >= 0]:
                 start = mj_model.mesh_vertadr[mesh_index]
                 vertices = mj_model.mesh_vert[start:start + mj_model.mesh_vertnum[mesh_index]]
@@ -312,7 +345,7 @@ class G1TactileSensor(Sensor[G1TactileData]):
             "signed_valid": ("signed_distance_valid", bool), "inside": ("inside_object", bool),
             "near": ("near_surface", bool), "contact": ("geometric_contact", bool), "valid": ("valid", bool),
             "nearest": ("nearest_point_w", wp.vec3), "normal": ("nearest_normal_w", wp.vec3),
-            "face": ("nearest_face", int),
+            "face": ("nearest_face", int), "target_geom": ("point_target_geom_id", int),
         }
         for field, (name, dtype) in fields.items():
             array = wp.zeros(self._shape, dtype=dtype, device=device)
@@ -337,9 +370,24 @@ class G1TactileSensor(Sensor[G1TactileData]):
             "force_N": None, "hardware_counts": None,
             "counts_response": self._counts_metadata(),
         }
+        if self._multiple_targets:
+            self.metadata.update({
+                "target_geom": None,
+                "target_geoms": [mj_model.geom(index).name for index in candidates],
+                "query_scope": "selected target geoms only; excludes unselected scene geoms and robot self-contact",
+                "surface_selection": "per point, minimum effective distance; signed for closed surfaces, "
+                                     "unsigned otherwise; first selected geom wins ties",
+                "nearest_surface_fields": "distance, sign validity, inside/contact, nearest point/normal/face "
+                                          "and point_target_geom_id describe the winning surface",
+                "point_target_geom_id_convention": "global MuJoCo geom id of the winning surface; "
+                                                   "-1 when all selected targets are invalid",
+                "signed_distance_convention": "negative inside the winning closed surface; NaN when the "
+                                              "winning surface is open or inconsistently wound; "
+                                              "not a signed distance to the union",
+            })
 
     def _counts_metadata(self):
-        return {
+        metadata = {
             "units": "synthetic_counts", "calibration_status": "uncalibrated",
             "contact_distance_m": self.cfg.contact_distance_m,
             "full_scale_depth_m": self.cfg.counts_full_scale_depth_m,
@@ -349,6 +397,15 @@ class G1TactileSensor(Sensor[G1TactileData]):
             "channel_pooling": "max before rounding",
             "invalid_counts": "zero placeholder; consult valid/channel_valid",
         }
+        if self._multiple_targets:
+            metadata.update({
+                "distance": "winning minimum effective distance across valid selected surfaces; "
+                            "signed when valid, unsigned otherwise",
+                "point_pooling": "max continuous response across valid selected surfaces, before rounding; never sum",
+                "channel_pooling": "max continuous response across original channel members "
+                                   "after per-point surface selection, before rounding",
+            })
+        return metadata
 
     def _compute_data(self):
         self.cfg.validate_counts_response()
@@ -360,7 +417,7 @@ class G1TactileSensor(Sensor[G1TactileData]):
             self._body_ids, self._local_points, self._local_normals, d.xpos, d.xmat,
             d.geom_xpos, d.geom_xmat, m.geom_dataid, m.geom_size,
             self._mesh_ids, self._mesh_signed, self._mesh_radius,
-            self._geom_id, self._geom_type, self.cfg.contact_distance_m, self._point_data,
+            self._geom_ids, self._geom_types, self.cfg.contact_distance_m, self._point_data,
         ], device=self._device)
         if wp.get_device(self._device).is_cuda:
             torch.cuda.current_stream(self._device).wait_stream(wp.stream_to_torch(wp.get_stream(self._device)))

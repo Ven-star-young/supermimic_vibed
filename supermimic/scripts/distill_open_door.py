@@ -15,7 +15,7 @@ from supermimic.distillation.open_door import (
     DaggerCoordinator, FrozenOpenDoorExpert, OpenDoorDaggerConfig, OpenDoorStudentPolicy,
 )
 from supermimic.distillation.open_door.models import TactileHistory
-from supermimic.scripts.evaluate import _restore_open_door_config
+from supermimic.scripts.evaluate import _restore_open_door_config, _sha256
 from supermimic.scripts.play_policy import policy_digest
 from supermimic.tasks.open_door.models import Policy
 
@@ -52,6 +52,9 @@ def make_env_cfg(config, checkpoint):
             sensor.contact_distance_m = config.tactile_contact_distance_m
             sensor.counts_full_scale_depth_m = config.tactile_counts_full_scale_depth_m
             sensor.counts_exponent = config.tactile_counts_exponent
+            if config.tactile_geom_names is not None:
+                sensor.geom_name = None
+                sensor.geom_names = config.tactile_geom_names
     return configure_depth_camera(cfg) if config.use_depth else cfg
 
 
@@ -94,7 +97,7 @@ def collect(env, coordinator, tactile_history, steps, beta):
             "episodes": episodes}
 
 
-def save_student(path, coordinator, sensor, checkpoint, metrics):
+def save_student(path, coordinator, sensor, checkpoint, metrics, source_hashes=None):
     """Save the deployable student, input schema and tactile provenance."""
     config = coordinator.config
     counts_only = config.use_tactile and not config.tactile_include_valid
@@ -103,6 +106,8 @@ def save_student(path, coordinator, sensor, checkpoint, metrics):
                      "tactile_latent_dim": 64 if config.use_tactile else 0, "action_dim": 29,
                      "history_order": "oldest_to_newest",
                      "tactile_units": "uint8_counts" if config.use_tactile else None}
+    if config.mask_door_goal:
+        policy_config["mask_door_goal"] = True
     if counts_only:
         policy_config["tactile_include_valid"] = False
     kind = "open_door_tactile_student" if config.use_tactile else "open_door_proprio_student"
@@ -130,6 +135,7 @@ def save_student(path, coordinator, sensor, checkpoint, metrics):
             "include_valid": config.tactile_include_valid if config.use_tactile else None,
         },
         "metrics": metrics,
+        **(source_hashes or {}),
     }
     if config.use_depth:
         payload["camera_metadata"] = HDMI_CAMERA_METADATA
@@ -144,6 +150,9 @@ def train(config):
         raise FileExistsError(f"Output directory is not empty: {output}")
     torch.manual_seed(config.seed)
     checkpoint = torch.load(config.expert_checkpoint, map_location="cpu", weights_only=False)
+    source_hashes = {"expert_checkpoint_sha256": _sha256(config.expert_checkpoint)}
+    if Path(config.motion_dir).is_file():
+        source_hashes["reference_sha256"] = _sha256(config.motion_dir)
     env = ManagerBasedRlEnv(make_env_cfg(config, checkpoint), device=config.device)
     try:
         env.command_manager.get_term("motion").task.validate_checkpoint(checkpoint)
@@ -151,7 +160,8 @@ def train(config):
         expert.load_checkpoint(checkpoint)
         student = OpenDoorStudentPolicy(use_tactile=config.use_tactile,
                                        tactile_include_valid=config.tactile_include_valid,
-                                       use_depth=config.use_depth).to(config.device)
+                                       use_depth=config.use_depth,
+                                       mask_door_goal=config.mask_door_goal).to(config.device)
         if config.initialize_goal_from_teacher:
             student.initialize_goal_from_expert(expert.expert)
         coordinator = DaggerCoordinator(expert, student, config=config, device=config.device)
@@ -175,7 +185,7 @@ def train(config):
                 stream.flush()
                 print(json.dumps(metrics), flush=True)
                 if path is not None:
-                    save_student(path, coordinator, env.scene["tactile"], checkpoint, metrics)
+                    save_student(path, coordinator, env.scene["tactile"], checkpoint, metrics, source_hashes)
 
             collected = collect(env, coordinator, history, config.bc_rollout_steps, 1.0)
             metrics = coordinator.pretrain_bc()

@@ -6,6 +6,12 @@ Sitting、OpenDoor 和 OpenDoorSide 默认注册 `tactile` 传感器，查询 46
 新增背部开门 expert 实验可显式开启 Actor 触觉，见下文。
 布局来源、区域覆盖、原文件哈希及腕部模型差异见[资产说明](../supermimic/assets/g1/tactile/README.md)。
 
+OpenDoor 的历史模型只查询 `door_panel`，因此旧 DT15 的触觉输入**不包含墙面**。
+传感器现支持显式多个表面；带两侧墙的开门回放默认显示门板与墙的合并触觉。
+页面 `Touch display` 可在环境显示和 checkpoint 传感器之间切换，
+`Policy tactile input` 单独显示模型实际读取的范围。旧策略仍读取其训练时的门板输入；
+环境热图出现墙面响应不意味着旧策略已经能感知墙面。
+
 ## 部署与显示
 
 在仓库根目录运行，浏览器打开终端打印的地址（默认 `http://127.0.0.1:8089`）：
@@ -90,8 +96,26 @@ OpenDoor 和 OpenDoorSide 分别默认使用 `data/motions/open_door_prepared/` 
 
 ## 几何查询与有效性
 
-每个传感器查询目标实体中的一个 geom，默认选唯一 visual mesh，否则选唯一 collision geom；
-有多个候选时需设置实体内名称 `geom_name`，不加实体前缀。查询不包含地面、机器人自身或其他实体。
+每个传感器默认查询目标实体中的一个 geom：选唯一 visual mesh，否则选唯一 collision geom；
+多个候选时需用 `geom_name` 指定单表面，或 `geom_names` 显式指定多个表面。
+名称相对 `target_entity`，不加实体前缀；这两个配置互斥。查询不包含未选中的几何或机器人自身。
+
+开门完整环境触觉可配置为：
+
+```python
+G1TactileSensorCfg(
+    name="tactile", target_entity="door", geom_name=None,
+    geom_names=("door_panel", "door_wall_latch", "door_wall_hinge"),
+)
+```
+
+每个皮肤点在有效目标中选最小有效距离（闭合表面用有符号距离，开放表面用无符号距离），
+等价于取最大的连续 counts 响应；再沿原成员关系聚合为112通道，**不把多个物体的counts相加**。
+距离相同时按目标列表顺序选第一个。距离、符号、inside/contact、最近点/法向/face和
+`point_target_geom_id` 描述这个获胜表面，而不是所有几何并集的精确SDF。
+部分目标查询无效时可使用其它有效目标；全部无效时输出零counts、false validity和geom id −1。
+多目标 metadata 使用 `target_geom=null`、显式 `target_geoms` 和新的查询/池化说明；
+单目标原有 metadata 与数值保持兼容。
 
 网格使用原三角面 BVH，而非采样点或凸分解碰撞壳；box、sphere、capsule、cylinder、plane
 使用解析表面。空网格、退化面、Warp 会跳过的极细长面及不支持的 geom 类型会报错。
@@ -169,6 +193,21 @@ counts = data.channel_counts  # [num_envs, 112]，uint8，需配合 channel_vali
 | `channel_geometric_contact`, `channel_contact_point_count` | `[112]` | 接触判定／接触成员数 |
 | `point_counts`, `channel_counts` | `[464]`, `[112]` | 0–255 合成响应，uint8；无效时填 0 |
 | `compression_depth_m` | `[464]` | counts 映射的有效深度，米；无效时填 0 |
+| `point_target_geom_id` | `[464]` | 获胜表面的全局 MuJoCo geom id；无有效目标为 −1 |
+
+## 后续 DAgger 重训的传感器范围
+
+在已有 OpenDoor DAgger JSON 中显式加入：
+
+```json
+"tactile_geom_names": ["door_panel", "door_wall_latch", "door_wall_hinge"]
+```
+
+默认省略或设 `null` 保持旧门板范围。采集、历史、dataset和112通道网络结构继续复用，
+checkpoint会保存实际多表面metadata；新模型回放和评测从保存配置恢复目标列表并核对范围。
+旧checkpoint缺少这个字段时按门板模型加载，不能仅修改旧checkpoint的标签冒充多表面训练。
+这里扩展的是原生几何传感器与DAgger输入；旧触觉expert的可微 `DoorTactile` 想象模型仍是门板专用，
+没有自动改成墙面可微模型。本次未启动任何重训。
 
 向 observation manager 导出可在创建环境前添加独立组：
 

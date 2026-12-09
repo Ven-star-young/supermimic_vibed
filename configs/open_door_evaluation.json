@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "reference": "data/motions/kimodo_back_door_cycle/kimodo_back_door_cycle.npz",
+  "teacher": "logs/Supercomputer/back_open_door/2026-11-24_14-19-37_back_door_cycle/model_10000.pt",
+  "train_seeds": [0, 1, 2],
+  "rounds": [1, 16],
+  "runs": [
+    {
+      "name": "D_s0", "modality": "D", "seed": 0, "goal_mode": "full",
+      "directory": "logs/Supercomputer/back_open_door/open_door_dagger_kimodo_depth_rand_teacher_10000"
+    },
+    {
+      "name": "DT_s0", "modality": "DT", "seed": 0, "goal_mode": "full",
+      "directory": "logs/open_door_dagger_kimodo_depth_tactile_s0"
+    },
+    {
+      "name": "D_s1", "modality": "D", "seed": 1, "goal_mode": "full",
+      "directory": "logs/open_door_dagger_kimodo_depth_s1"
+    },
+    {
+      "name": "DT_s1", "modality": "DT", "seed": 1, "goal_mode": "full",
+      "directory": "logs/open_door_dagger_kimodo_depth_tactile_s1"
+    },
+    {
+      "name": "D_s2", "modality": "D", "seed": 2, "goal_mode": "full",
+      "directory": "logs/open_door_dagger_kimodo_depth_s2"
+    },
+    {
+      "name": "DT_s2", "modality": "DT", "seed": 2, "goal_mode": "full",
+      "directory": "logs/open_door_dagger_kimodo_depth_tactile_s2"
+    }
+  ],
+  "ood_ranges": {
+    "mass": [4.0, 20.0],
+    "damping": [1.0, 10.0],
+    "hinge_friction": [0.1, 1.0],
+    "stiffness": [5.0, 40.0],
+    "robot_friction": [0.15, 1.8]
+  },
+  "splits": {
+    "development": {"seed": 20261207, "random_samples": 32},
+    "holdout": {"seed": 20261208, "random_samples": 128}
+  },
+  "include_boundaries": true,
+  "include_perturbations": true,
+  "experiment": {
+    "contact_window_s": [8.47, 16.3],
+    "perturbation_time_s": 11.6,
+    "hinge_delta_velocity_rad_s": 0.5,
+    "recovery_tolerance_rad": 0.08726646259971647,
+    "recovery_hold_s": 0.5,
+    "recovery_deadline_s": 3.0
+  },
+  "tactile": {"delay_steps": 5, "shuffle_seed": 20261209},
+  "bootstrap": {"seed": 20261210, "samples": 2000}
+}

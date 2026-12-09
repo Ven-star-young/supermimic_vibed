@@ -27,10 +27,14 @@ class OpenDoorDaggerConfig:
     num_envs: int = 16
     use_tactile: bool = True
     use_depth: bool = False
+    # Mask only the student's reference door angle/velocity during training and inference.
+    mask_door_goal: bool = False
     # Legacy configs/checkpoints included validity as a learned input feature.
     tactile_include_valid: bool = True
     initialize_goal_from_teacher: bool = False
     tactile_layout: str = "original_outer"
+    # None preserves the legacy door-panel-only input; names are relative to door/.
+    tactile_geom_names: tuple[str, ...] | None = None
     tactile_contact_distance_m: float = 0.004
     tactile_counts_full_scale_depth_m: float = 0.010
     tactile_counts_exponent: float = 1.0
@@ -64,12 +68,22 @@ class OpenDoorDaggerConfig:
             raise ValueError("use_tactile must be boolean")
         if not isinstance(self.use_depth, bool):
             raise ValueError("use_depth must be boolean")
+        if not isinstance(self.mask_door_goal, bool):
+            raise ValueError("mask_door_goal must be boolean")
         if not isinstance(self.tactile_include_valid, bool):
             raise ValueError("tactile_include_valid must be boolean")
         if not isinstance(self.initialize_goal_from_teacher, bool):
             raise ValueError("initialize_goal_from_teacher must be boolean")
         if self.tactile_layout not in ("original_outer", "inner_arms_v1"):
             raise ValueError("Unknown tactile layout")
+        if self.tactile_geom_names is not None:
+            names = self.tactile_geom_names
+            if (not isinstance(names, (list, tuple)) or not names
+                    or any(not isinstance(name, str) or not name or name != name.strip()
+                           or "/" in name or "\\" in name for name in names)
+                    or len(set(names)) != len(names)):
+                raise ValueError("tactile_geom_names must be distinct nonempty names relative to door/")
+            object.__setattr__(self, "tactile_geom_names", tuple(names))
         from ...tactile import G1TactileSensorCfg
         G1TactileSensorCfg(name="tactile", contact_distance_m=self.tactile_contact_distance_m,
             counts_full_scale_depth_m=self.tactile_counts_full_scale_depth_m,
