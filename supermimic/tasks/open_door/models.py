@@ -65,7 +65,7 @@ class Policy(TrackingPolicy):
 
 
 class WorldModel(TrackingWorldModel):
-    """80 state features + 29 actions + 43 context values -> 72 increments."""
+    """80 state features + 29 actions + task physical context -> 72 increments."""
 
     def __init__(self, dynamics=None, hidden=(2048, 2048, 2048)):
         super().__init__(hidden=hidden, dynamics=DoorDynamics() if dynamics is None else dynamics)
@@ -74,12 +74,12 @@ class WorldModel(TrackingWorldModel):
         # Hinge xyz already enters through relative features, so avoid adding
         # absolute coordinates as a second input to the dynamics MLP.
         return torch.cat((self.dynamics.features(S, normalized_context), action,
-                          normalized_context[..., :33], normalized_context[..., 36:46]), -1)
+                          normalized_context[..., :33], normalized_context[..., 36:]), -1)
 
 
 class Critic(TrackingCritic):
-    """205 current privileged features plus 75 channels per future frame."""
+    """Current privileged features plus 75 channels per future frame."""
 
-    def __init__(self, goal_frames=10):
-        self.in_dim = 205 + 75 * goal_frames
+    def __init__(self, goal_frames=10, *, feature_dim=205):
+        self.in_dim = feature_dim + 75 * goal_frames
         super().__init__(self.in_dim)

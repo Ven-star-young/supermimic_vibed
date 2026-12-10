@@ -178,7 +178,8 @@ def _restore_open_door_config(cfg, checkpoint):
     expected = "g1_open_door_side" if isinstance(command, SideDoorCommandCfg) else "g1_open_door"
     if metadata.get("name") != expected:
         raise ValueError(f"OpenDoor checkpoint task mismatch: expected {expected}, got {metadata.get('name')}")
-    if metadata.get("schema_version") != 2:
+    schema = metadata.get("schema_version")
+    if schema not in (2, 3):
         raise ValueError("OpenDoor checkpoint schema mismatch: fixed-physics checkpoints cannot "
                          "implicitly adopt the new door randomization distribution")
     physical_fields = {"door_mass", "door_damping", "door_friction", "robot_door_friction",
@@ -187,6 +188,26 @@ def _restore_open_door_config(cfg, checkpoint):
     if set(physics) != physical_fields:
         raise ValueError("OpenDoor checkpoint door_physics fields do not match the task schema")
     updates = dict(physics)
+    if schema == 3:
+        closer = metadata.get("door_closer", {})
+        reset = metadata.get("training_reset", {})
+        if (metadata.get("dynamics_schema") != "open-door-g1-near-closed-v1"
+                or set(closer) != set(asdict(command.closer_cfg)) or closer.get("enabled") is not True):
+            raise ValueError("Invalid near-closed door checkpoint configuration")
+        if set(reset) != {"reset_noise", "reset_cfg", "physical_cfg", "reset_max_penetration", "reset_attempts"}:
+            raise ValueError("Near-closed checkpoint reset configuration is incomplete")
+        updates["closer_cfg"] = replace(command.closer_cfg, **closer)
+        for field in ("reset_cfg", "physical_cfg"):
+            current, values = getattr(command, field), reset[field]
+            if set(values) != set(asdict(current)):
+                raise ValueError(f"Near-closed checkpoint {field} differs from the task schema")
+            updates[field] = replace(current, **values)
+        for field in ("reset_noise", "reset_max_penetration", "reset_attempts"):
+            updates[field] = reset[field]
+    else:
+        # Loading an old teacher into a config that selected the new model must
+        # restore its original physics, not silently keep a near-closed callback.
+        updates["closer_cfg"] = replace(command.closer_cfg, enabled=False)
     updates["actor_observation"] = metadata.get("actor_observation_mode", "state")
     tactile = metadata.get("tactile")
     updates["use_tactile"] = tactile is not None
@@ -300,6 +321,9 @@ def score_checkpoint(path: Path, args):
 def _door_scenarios(command, args):
     from supermimic.tasks.open_door.events import DoorRandomizationCfg
 
+    if command.closer_cfg.enabled:
+        raise ValueError("The five-axis --door-sweep is for linear doors; near-closed doors require "
+                         "coupled closer scenarios. Omit --door-sweep for nominal evaluation.")
     fields = dict(mass="door_mass", damping="door_damping", hinge_friction="door_friction",
                   stiffness="door_stiffness", robot_friction="robot_door_friction")
     ranges = command.door_randomization_cfg

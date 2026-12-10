@@ -9,8 +9,9 @@ from ...rotations import yaw_mat
 class DoorDynamics:
     """State: robot ``(p,R,v,w,q,qd)``, then scalar ``theta, omega``.
 
-    Context: robot33, hinge_xyz3, width/height/thickness, mass, damping,
-    hinge_friction, ground_friction, robot_door_friction, stiffness, springref.
+    Context: robot33, hinge_xyz3, width/height/thickness, mass, opening damping,
+    hinge_friction, ground_friction, robot_door_friction, then either the legacy
+    stiffness/springref or near-closed peak/hold/release-angle/closing-damping.
     The supplied asset opens about -Z; theta remains its positive joint angle.
     """
 
@@ -19,10 +20,18 @@ class DoorDynamics:
     physical_context_dim = 43
     physics_scale = (1., 2., .1, 10., 1., 1., 1., 1., 20., 1.)
 
-    def __init__(self, base_yaw=0., hinge_sign=-1.):
+    def __init__(self, base_yaw=0., hinge_sign=-1., *, near_closed=False):
         if hinge_sign not in (-1., 1.):
             raise ValueError("Door hinge_sign must be -1 or +1")
+        if not isinstance(near_closed, bool):
+            raise ValueError("Door near_closed must be boolean")
         self.base_yaw, self.hinge_sign = float(base_yaw), float(hinge_sign)
+        self.near_closed = near_closed
+        if near_closed:
+            self.context_dim = 48
+            self.physical_context_dim = 45
+            self.input_dim = 154
+            self.physics_scale = (1., 2., .1, 10., 5., 1., 1., 1., 20., 10., .2, 20.)
 
     @staticmethod
     def pack(S):
@@ -45,12 +54,11 @@ class DoorDynamics:
     def features(self, S, context):
         return torch.cat((G1Dynamics.features(S[:6]), self.door_features(S, context)), -1)
 
-    @staticmethod
-    def normalize_context(context):
+    def normalize_context(self, context):
         # Keep hinge xyz in meters: relative door features consume it directly.
-        scale = context.new_tensor(DoorDynamics.physics_scale)
+        scale = context.new_tensor(self.physics_scale)
         return torch.cat((G1Dynamics.normalize_context(context[..., :33]),
-                          context[..., 33:36], context[..., 36:46] / scale), -1)
+                          context[..., 33:36], context[..., 36:] / scale), -1)
 
     @staticmethod
     def read_sim_state(command):

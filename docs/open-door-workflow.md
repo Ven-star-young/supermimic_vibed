@@ -11,6 +11,70 @@ Runner、Replay、PD 控制和 reference clock；网络复用 Tracking 的 MLP�
 无触觉背部JSON显式选择video7→video1→video8完整reference，触觉JSON仍选择video1，
 侧面JSON选择video6，避免同目录自动混合不同实验。
 
+### 近闭门高阻力模型
+
+[`configs/open_door_kimodo_wide_dr.json`](../configs/open_door_kimodo_wide_dr.json) 通过
+`task.closer_cfg.enabled=true` 选择近闭门模型，从头训练无触觉full-state teacher。
+它沿用单铰链和原门几何，闭门力矩幅值为
+`hold + (peak-hold)*exp(-ln(10)*(max(theta,0)/release_angle)^2)`。
+`release_angle` 使用rad，表示额外力矩下降90%的角度；名义保持/峰值12/18 N·m、角度10°。
+开门阻尼为5，关门阻尼为20 N·m·s/rad。Warp passive callback进入每个物理子步和forward，
+方向阻尼由原生implicitfast处理；原线性弹簧关闭，不与新力矩叠加。
+
+每次reset联合抽样，一段episode内保持参数不变：
+
+| 参数 | 配置位置 | 训练范围 |
+|---|---|---|
+| 保持力矩 | `closer_cfg.hold_torque_range` | 6–14 N·m |
+| 峰值/保持比 | `closer_cfg.peak_ratio_range` | 1.3–2.0 |
+| 下降角 | `closer_cfg.release_angle_range` | 5–15°，JSON存rad |
+| 关向阻尼/峰值比 | `closer_cfg.damping_ratio_range` | 0.9–1.6 s/rad |
+| 门质量 | `door_randomization_cfg.mass` | 5–16 kg |
+| 开向阻尼 | `door_randomization_cfg.damping` | 2–8 N·m·s/rad |
+| 铰链摩擦 | `door_randomization_cfg.hinge_friction` | 0.25–1 N·m |
+| 机器人—门摩擦 | `door_randomization_cfg.robot_friction` | 0.3–1.2 |
+
+峰值=`hold*peak_ratio`。关向阻尼=`max(opening_damping, eta*peak)`，其中
+`eta=max(sampled_ratio,sqrt(I/(2*energy_limit)))`。`energy_limit=1 J`约束从静止、无外部做功
+自由回关的动能上界，是本实验的回关设计参数。脚地摩擦按已有startup机制采样0.5–1.2；
+play为1.0。质量、惯量、全部实际闭门器参数均同步写入Replay context。
+
+新模式保留state73、Actor102和goal750，context变为48、WM输入154、Critic输入957。
+schema3记录`door_closer`及完整`training_reset`；旧线性模式仍用schema2和原有维度。
+旧/新WM不能混用；普通恢复要求配置一致，同一动力学模式的WM初始化可改变物性范围。
+
+新参考为`data/motions/kimodo_back_door_cycle/kimodo_back_door_cycle_near_closed.npz`及同名XML/JSON。
+所有机器人轨迹和释放前门角保持原值，释放仍在16.787757 s；被动关门从旧17.299757 s改为
+18.687757 s（约1.90秒）。NPZ的`door_dynamics_schema`防止新参考与线性模型误配。
+XML中custom标记明确要求运行时闭门器回调，不能把单独加载XML解释成完整新动力学。
+数据目录被Git忽略，部署时须同步这组文件，或重新生成：
+
+```bash
+.venv/bin/python -m tools.generate_kimodo_door update-closer \
+  data/motions/kimodo_back_door_cycle/kimodo_back_door_cycle.npz \
+  data/motions/kimodo_back_door_cycle/kimodo_back_door_cycle_near_closed.npz \
+  --config configs/open_door_kimodo_wide_dr.json --overwrite
+```
+
+新配置默认`reset_noise=true`，仍使用adaptive RSI。扰动半宽扩为位置(0.10,0.10,0.02)m、
+世界系旋转向量(0.15,0.15,0.35)rad、root线速度(0.75,0.75,0.30)m/s、
+root角速度(0.78,0.78,1.20)rad/s、关节位置0.15rad。play即使恢复了该声明也不施加噪声。
+near模式训练reset会筛查实际机器人—门/墙/地面接触；穿透超过`reset_max_penetration=0.01m`
+时重新抽样，总共最多尝试`reset_attempts=8`次，仍无可用样本则回退干净参考。
+`reset_resample_count`、`reset_clean_fallback`和`reset_penetration_m`记录这种条件采样；
+训练CSV/TensorBoard按实际开始采集的reset数量加权汇总，并记录`reset_samples`。
+不把接受后的分布声称为未筛选的独立均匀分布。
+
+```bash
+./run_open_door.sh --config configs/open_door_kimodo_wide_dr.json --check
+./run_open_door.sh --config configs/open_door_kimodo_wide_dr.json
+```
+
+普通play/评测和DAgger配置恢复支持schema3，并需选择新参考。旧五轴`--door-sweep`和
+`evaluate_open_door`协议只描述线性门，会明确拒绝新模式；联合闭门器场景可以使用底层
+`evaluate_door_sweep`，其physics表另支持`hold_torque/peak_ratio/release_angle/damping_ratio`。
+`tools/play_tactile.py`的线性门`--door-physics-scale`不适用于此模式。
+
 ## 数据适配
 
 来源处理放在已有 `motion_data/converters/`，本次增加 `gmr.py`：

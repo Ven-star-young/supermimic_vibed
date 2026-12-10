@@ -74,7 +74,18 @@ def build_parser():
     parser.add_argument("--door-scenario", help="Exact initialization scenario name from that protocol")
     parser.add_argument("--door-policy", choices=("D", "DT", "teacher"), default="D",
                         help="Frozen policy to replay with --door-protocol (default: D)")
+    parser.add_argument("--door-physics-scale", type=float,
+                        help="Scale door (mass, stiffness, damping, hinge friction) by lambda*(8,20,5,.5)")
     return parser
+
+
+def scaled_door_physics(scale, robot_friction, num_envs=1):
+    """Explicit evaluation physics; keep the checkpoint's task contract intact."""
+    if not np.isfinite(scale) or scale <= 0:
+        raise ValueError("Door physics scale must be finite and positive")
+    return {"mass": [8. * scale] * num_envs, "stiffness": [20. * scale] * num_envs,
+            "damping": [5. * scale] * num_envs, "hinge_friction": [.5 * scale] * num_envs,
+            "robot_friction": [robot_friction] * num_envs}
 
 
 def door_playback_case(args):
@@ -83,6 +94,8 @@ def door_playback_case(args):
         if args.door_scenario is not None:
             raise ValueError("--door-scenario requires --door-protocol")
         return None
+    if getattr(args, "door_physics_scale", None) is not None:
+        raise ValueError("--door-physics-scale cannot override saved --door-protocol physics")
     if not args.door_scenario:
         raise ValueError("--door-protocol requires an exact --door-scenario")
     if any(getattr(args, key) is not None for key in ("layout", "counts_full_scale_mm", "counts_exponent")):
@@ -163,6 +176,11 @@ def load_deployment(args):
     the environment. The viewer invokes this callback automatically.
     """
     scenario = door_playback_case(args)
+    physics_scale = getattr(args, "door_physics_scale", None)
+    if physics_scale is not None:
+        if args.task == "sitting":
+            raise ValueError("--door-physics-scale requires an OpenDoor task")
+        scaled_door_physics(physics_scale, 0.)  # Validate before opening a checkpoint.
     if args.task != "sitting" and (args.split or args.data_root or args.partition != "all" or args.index):
         raise ValueError("--split/--data-root/--partition/--index are Sitting options; use --reference for a door motion")
     default_checkpoint, task_id, default_reference = PRESETS[args.task]
@@ -231,6 +249,9 @@ def load_deployment(args):
                                        else ROOT / default_reference)).expanduser().resolve()
         cfg = load_env_cfg(task_id, play=True)
         _restore_open_door_config(cfg, task_checkpoint)
+        if physics_scale is not None and cfg.commands["motion"].closer_cfg.enabled:
+            raise ValueError("--door-physics-scale is a linear-door control; near-closed playback uses "
+                             "the checkpoint's closer parameters.")
         command = cfg.commands["motion"]
         command.motion_dir = str(reference)
         command.motion_files = ()
@@ -243,6 +264,9 @@ def load_deployment(args):
             clip = load_motion(reference)
             cfg.episode_length_s = max(cfg.episode_length_s, (len(clip["root_pos"]) - 1) / float(clip["fps"]) + 1)
             cfg.events["door_physics"].params["physics"] = {key: [value] for key, value in scenario["physics"].items()}
+        elif physics_scale is not None:
+            cfg.events["door_physics"].params["physics"] = scaled_door_physics(
+                physics_scale, command.robot_door_friction)
     cfg.scene.num_envs, cfg.auto_reset, cfg.seed = 1, False, args.seed
     if use_depth or args.camera_view:
         cfg = configure_depth_camera(cfg, rgb=args.camera_view)
@@ -271,6 +295,7 @@ def load_deployment(args):
                                           geom_name=None, geom_names=targets),)
     native = ManagerBasedRlEnv(cfg, device=args.device)
     native.tactile_display_sensor_name = display_sensor_name
+    native.door_physics_scale = physics_scale
     try:
         if scenario is not None:
             install_door_playback_reset(native, scenario)
@@ -331,7 +356,7 @@ def load_deployment(args):
 
 def tactile_colors(distance_mm, contact, valid, mode, limit_mm, counts):
     """One fixed display scale shared by point markers and channel cells."""
-    if mode == "Counts (0-255)":
+    if mode in ("Counts (0-255)", "Force counts (0-255)"):
         strength = counts.astype(float) / 255.
     elif mode == "Contact":
         strength = contact.astype(float)
@@ -395,10 +420,11 @@ def channel_image(distance_mm, contact, valid, zones, mode, limit_mm, counts, *,
                     value = "--"
                 else:
                     value = (f"{distance_mm[i]:.1f}" if mode == "Distance (mm)" else
-                             str(int(counts[i] if mode == "Counts (0-255)" else contact[i])))
+                             str(int(counts[i] if mode in ("Counts (0-255)", "Force counts (0-255)") else contact[i])))
                 draw.text((left + 24, top + 13), value, font=font, fill="white", anchor="mm")
     draw.text((16, 609), "White: contact | Cyan: selected channel | Gray: invalid", font=font, fill=(190, 203, 218))
     legend = ("Labels: raw packet indices (1-based); colors: output" if show_raw_ids else
+              "Normal force counts / initial scale: 0 to 255" if mode == "Force counts (0-255)" else
               "Synthetic counts / uncalibrated: 0 to 255" if mode == "Counts (0-255)" else
               f"Distance colors: 0 to {limit_mm} mm" if mode == "Distance (mm)" else
               "Contact: 0 = inactive, 1 = active")
@@ -420,7 +446,7 @@ class TactileViewer(ViserPlayViewer):
         policy_sensor = native.scene["tactile"]
         policy_targets = policy_sensor.metadata.get("target_geoms") or [policy_sensor.metadata["target_geom"]]
         self._policy_touch_description = ("None (diagnostic display only)" if tactile_diagnostic_only else
-                                          ", ".join(policy_targets))
+                                          "Geometric counts: " + ", ".join(policy_targets))
         self._touch_sources = ({"Environment: door + walls (diagnostic)": display_name,
                                 "Checkpoint sensor": "tactile"} if display_name != "tactile" else
                                {"Checkpoint sensor": "tactile"})
@@ -445,6 +471,17 @@ class TactileViewer(ViserPlayViewer):
                 yaw = np.degrees(scenario.get("initial_yaw_offset_rad", 0.))
                 gui.add_markdown(f"**Scenario:** {html.escape(scenario['name'])}\n\n"
                                  f"Start: {scenario['start_time_s']:g} s · XY: ({dx*100:.2f}, {dy*100:.2f}) cm · yaw: {yaw:.2f}°")
+            scale = getattr(self.env.unwrapped, "door_physics_scale", None)
+            self._door_physics_description = None
+            if scale is not None:
+                with gui.add_folder("Door physics"):
+                    options = tuple(dict.fromkeys(f"{value:g}" for value in (1., 2., 2.5, 3., scale)))
+                    self._door_scale = gui.add_dropdown("Lambda", options, initial_value=f"{scale:g}")
+                    self._door_scale.on_update(lambda event: self.request_action(
+                        "CUSTOM", ("door_physics_scale", float(event.target.value))))
+                    self._door_physics_description = gui.add_markdown("")
+                    gui.add_markdown("Changing lambda restarts the episode from the same reference start. "
+                                     "The policy and tactile count scale stay fixed.")
             playback = gui.add_button_group("Playback", ("Play / Pause", "Step", "Reset"))
 
             @playback.on_click
@@ -463,7 +500,8 @@ class TactileViewer(ViserPlayViewer):
                 self._channel = gui.add_dropdown("Highlight channel", self._channel_options)
                 self._channel_details = gui.add_markdown("Select a channel to highlight its member points in cyan.")
             with gui.add_folder("Display", expand_by_default=False):
-                self._mode = gui.add_dropdown("Output", ("Counts (0-255)", "Distance (mm)", "Contact"))
+                self._mode = gui.add_dropdown("Output", ("Force counts (0-255)", "Counts (0-255)",
+                                                         "Distance (mm)", "Contact"))
                 self._full_scale = gui.add_number("Counts full-scale depth (mm)",
                     initial_value=tactile_cfg.counts_full_scale_depth_m * 1000., min=0., step=.1,
                     disabled=self._mapping_locked, hint="Smaller positive depths give higher synthetic counts.")
@@ -484,6 +522,18 @@ class TactileViewer(ViserPlayViewer):
     def _handle_custom_action(self, action, payload):
         if payload == "tactile_redraw":
             self._scene.needs_update = True
+            return True
+        if isinstance(payload, tuple) and len(payload) == 2 and payload[0] == "door_physics_scale":
+            native = self.env.unwrapped
+            scale = float(payload[1])
+            command = native.command_manager.get_term("motion")
+            physics = scaled_door_physics(scale, command.cfg.robot_door_friction, native.num_envs)
+            # EventManager owns a copy of its configs. Change the actual reset term
+            # on the main loop thread, then let reset update model fields and xi.
+            native.event_manager.get_term_cfg("door_physics").params["physics"] = physics
+            native.cfg.events["door_physics"].params["physics"] = physics
+            native.door_physics_scale = scale
+            self.reset_environment()
             return True
         return super()._handle_custom_action(action, payload)
 
@@ -545,6 +595,12 @@ class TactileViewer(ViserPlayViewer):
 
     def _update_tactile(self):
         native = self.env.unwrapped
+        if self._door_physics_description is not None:
+            xi = native.command_manager.get_term("motion").xi[0]
+            self._door_physics_description.content = (
+                f"**λ = {native.door_physics_scale:g}** · Applied door physics\n\n"
+                f"m **{float(xi[39]):g} kg** · k **{float(xi[44]):g} N·m/rad**\n\n"
+                f"b **{float(xi[40]):g} N·m·s/rad** · τf **{float(xi[41]):g} N·m**")
         sensor = native.scene[self._touch_sources[self._touch_source.value]]
         # UI callbacks only request a redraw. Apply mapping edits on this main thread.
         full_scale_mm, exponent = self._full_scale.value, self._exponent.value
@@ -560,7 +616,7 @@ class TactileViewer(ViserPlayViewer):
             else:
                 sensor.cfg.counts_full_scale_depth_m = response_cfg.counts_full_scale_depth_m
                 sensor.cfg.counts_exponent = response_cfg.counts_exponent
-        self._counts_description.content = (
+        geometry_description = (
             "**Displayed surfaces:** " + html.escape(", ".join(sensor.metadata.get("target_geoms") or [sensor.metadata["target_geom"]])) + "\n\n" +
             f"**Synthetic counts / uncalibrated** · Full-scale depth **{full_scale_mm:g} mm** · "
             f"Exponent **{exponent:g}**\n\n"
@@ -571,27 +627,65 @@ class TactileViewer(ViserPlayViewer):
         reading = sensor.data
         fields = ("point_positions_w", "point_normals_w", "surface_distance_m", "geometric_contact", "valid",
                   "channel_surface_distance_m", "channel_geometric_contact", "channel_valid",
-                  "point_counts", "channel_counts")
+                  "point_counts", "channel_counts", "point_normal_force_N", "point_tangential_force_w",
+                  "point_force_counts", "channel_normal_force_N", "channel_tangential_force_w",
+                  "channel_force_counts", "force_point_positions_w", "force_point_normals_w")
         values = {name: getattr(reading, name)[0].detach().cpu().numpy().copy() for name in fields}
         channel_mm = values["channel_surface_distance_m"] * 1000
         mode, limit = self._mode.value, self._limit.value
+        force_mode = mode == "Force counts (0-255)"
+        force_valid = bool(reading.force_sample_valid[0])
+        force_time = float(reading.force_sample_time_s[0])
+        point_counts = values["point_force_counts"] if force_mode else values["point_counts"]
+        channel_counts = values["channel_force_counts"] if force_mode else values["channel_counts"]
+        point_contact = values["point_normal_force_N"] > 0 if force_mode else values["geometric_contact"]
+        channel_contact = values["channel_normal_force_N"] > 0 if force_mode else values["channel_geometric_contact"]
+        point_valid = np.full(464, force_valid) if force_mode else values["valid"]
+        channel_valid = np.full(112, force_valid) if force_mode else values["channel_valid"]
         self._limit.visible = mode == "Distance (mm)"
+        self._full_scale.visible = self._exponent.visible = not force_mode
+        if force_mode:
+            response = sensor.metadata["force_response"]
+            sample = f"Last physics sample: **{force_time:.3f} s**" if force_valid else "Waiting for a physics step."
+            self._counts_description.content = (
+                "**Normal force counts / initial scale** · "
+                f"Full scale **{response['full_scale_N']:.2f} N**\n\n"
+                f"Reference: {response['robot_mass_kg']:.3f} kg × "
+                f"{response['gravity_mps2']:g} m/s² × μ {response['ground_friction']:g}.\n\n"
+                "This is a starting scale, not a sensor load limit.\n\n"
+                "Force display is diagnostic; the checkpoint keeps its original tactile input.\n\n" + sample)
+        else:
+            self._counts_description.content = geometry_description
         selected = self._channel_options.index(self._channel.value) - 1
         selected_points = np.zeros(len(sensor.layout.point_ids), dtype=bool)
         if selected >= 0:
             members = sensor.layout.channel_members[selected]
             selected_points[members] = True
             links = ", ".join(dict.fromkeys(sensor.layout.link_names[i] for i in members))
-            self._channel_details.content = (
+            details = (
                 f"**{sensor.layout.channel_names[selected]}** · raw **{sensor.layout.raw_indices[selected] + 1}** "
                 f"(1-based) · vector **{selected}** (0-based)\n\n"
                 f"**{len(members)} member points** on {links}\n\n"
-                f"Counts **{int(values['channel_counts'][selected])}** · "
-                f"Distance **{channel_mm[selected]:.2f} mm** · Valid **{bool(values['channel_valid'][selected])}**")
+                f"Counts **{int(channel_counts[selected])}** · "
+                f"Distance **{channel_mm[selected]:.2f} mm** · Valid **{bool(channel_valid[selected])}**")
+            if force_valid:
+                tangent = np.linalg.norm(values["point_tangential_force_w"], axis=-1)
+                channel_tangent = np.linalg.norm(values["channel_tangential_force_w"][selected])
+                details += (
+                    f"\n\nNormal **{values['channel_normal_force_N'][selected]:.3f} N** · "
+                    f"Tangential magnitude **{channel_tangent:.3f} N** · "
+                    f"Force counts **{int(values['channel_force_counts'][selected])}**\n\n"
+                    "Probe | Normal (N) | Tangential magnitude (N) | Force counts\n"
+                    "--- | ---: | ---: | ---:\n" + "\n".join(
+                        f"{i} | {values['point_normal_force_N'][i]:.3f} | {tangent[i]:.3f} | "
+                        f"{int(values['point_force_counts'][i])}" for i in members))
+            else:
+                details += "\n\nForce sample unavailable until the next physics step."
+            self._channel_details.content = details
         else:
             self._channel_details.content = "Select a channel to highlight its member points in cyan."
-        self._heatmap.image = channel_image(channel_mm, values["channel_geometric_contact"],
-            values["channel_valid"], self.zones, mode, limit, values["channel_counts"],
+        self._heatmap.image = channel_image(channel_mm, channel_contact,
+            channel_valid, self.zones, mode, limit, channel_counts,
             show_raw_ids=self._raw_ids.value, selected_channel=selected if selected >= 0 else None)
         command = native.command_manager.get_term("motion")
         frame = int(command.time_steps[0] - command.motion.clip_start[0])
@@ -599,13 +693,19 @@ class TactileViewer(ViserPlayViewer):
             f"{frame * native.step_dt:.2f} s**\n\n"
             f"Geometry contact: points **{values['geometric_contact'].sum()}/464** · "
             f"channels **{values['channel_geometric_contact'].sum()}/112**\n\n"
-            f"Nonzero channels **{np.count_nonzero((values['channel_counts'] > 0) & values['channel_valid'])}/112** · "
-            f"Peak **{int(values['channel_counts'].max())}/255**")
+            f"{('Force' if force_mode else 'Geometric')} counts: nonzero channels "
+            f"**{np.count_nonzero((channel_counts > 0) & channel_valid)}/112** · "
+            f"Peak **{int(channel_counts.max())}/255**")
+        if force_mode and force_valid:
+            self._summary.content += (
+                f"\n\nUnassigned contact normal load: **{float(reading.unassigned_normal_force_N[0]):.3f} N** "
+                "(outside probe coverage).")
         if self._points.value or selected >= 0:
             colors = tactile_colors(values["surface_distance_m"] * 1000,
-                values["geometric_contact"], values["valid"], mode, limit, values["point_counts"]) / 255.
+                point_contact, point_valid, mode, limit, point_counts) / 255.
             # Display-only lift avoids z-fighting; measured points stay unchanged.
-            positions = values["point_positions_w"] + .001 * values["point_normals_w"]
+            prefix = "force_" if force_mode and force_valid else ""
+            positions = values[prefix + "point_positions_w"] + .001 * values[prefix + "point_normals_w"]
             for i, (point, color) in enumerate(zip(positions, colors, strict=True)):
                 if selected_points[i]:
                     color = np.array([70, 225, 255]) / 255.
@@ -623,8 +723,8 @@ def main(argv=None):
     server = None
     before = play_policy.policy_digest(policy)
     student = isinstance(policy, OpenDoorStudentPolicy)
-    diagnostic_only = (student or getattr(policy, "proprio_only", False)) and not policy.use_tactile
-    label = "G1 Proprio Policy / Tactile Diagnostics" if diagnostic_only else "G1 Policy + Tactile"
+    diagnostic_only = not getattr(policy, "use_tactile", False)
+    label = "G1 Policy / Tactile Diagnostics" if diagnostic_only else "G1 Policy + Tactile"
     if getattr(policy, "use_depth", False):
         label = "G1 Depth Policy / Tactile Diagnostics" if diagnostic_only else "G1 Depth + Tactile Policy"
     try:

@@ -5,6 +5,7 @@ python generate_kimodo_door.py generate OUTPUT --seed 42 --num-samples 4 --steps
 python -m tools.generate_kimodo_door refine SOURCE.npz OUTPUT.npz --native-motion NATIVE.npz
 python -m tools.generate_kimodo_door prepare-cycle OUTPUT
 python -m tools.generate_kimodo_door assemble-cycle PREFIX.npz SUFFIX.npz OUTPUT.npz --prefix-native PREFIX_NATIVE.npz --suffix-native SUFFIX_NATIVE.npz
+python -m tools.generate_kimodo_door update-closer SOURCE.npz OUTPUT.npz --config CONFIG.json
 
 Copy this script and the prepared folder into the Kimodo deployment for generation.
 Outputs are kinematic candidates; no robot dynamics are simulated.
@@ -965,6 +966,158 @@ def assemble_cycle(prefix: Path, suffix: Path, output: Path, prefix_native: Path
                       'ik_error_max_m': errors, 'release_cycle_s': report['release_cycle_s']}, indent=2))
 
 
+def update_closer_reference(source: Path, output: Path, *, config=None, integration_dt=.001,
+                            overwrite=False):
+    """Replace only the released door's return; preserve every robot array exactly."""
+    import math
+    import os
+    import tempfile
+    import xml.etree.ElementTree as ET
+    import mujoco
+    from motion_data import validate_motion
+    from motion_data.door import validate_door_asset
+    from supermimic.tasks.open_door.events import DoorCloserCfg
+
+    xml, metadata_path = source.with_suffix('.xml'), source.with_suffix('.json')
+    outputs = [output, output.with_suffix('.xml'), output.with_suffix('.json')]
+    inputs = [source, xml, metadata_path] + ([Path(config)] if config is not None else [])
+    if (output.suffix != '.npz' or {p.resolve() for p in outputs}.intersection(p.resolve() for p in inputs)):
+        raise ValueError('Closer update requires separate output NPZ/XML/JSON; source files are preserved')
+    if not overwrite and any(path.exists() for path in outputs):
+        raise ValueError('Closer reference output already exists; use --overwrite to replace it')
+    if not math.isfinite(integration_dt) or not 0 < integration_dt <= .005:
+        raise ValueError('integration_dt must be in (0, 0.005] seconds')
+    # load_motion/save_motion normalize quaternions. The source already validates;
+    # retaining its raw arrays avoids changing G1 poses through a second rounding.
+    with np.load(source, allow_pickle=False) as archive:
+        clip = {key: archive[key].copy() for key in archive.files}
+    validate_motion(clip)
+    validate_door_asset(clip, xml)
+    if (not np.allclose(clip['door_joint_axis'], [0, 0, -1], atol=1e-6)
+            or not np.allclose(clip['door_hinge_to_panel'],
+                               [0, -clip['door_panel_half_size'][1], 0], atol=1e-6)):
+        raise ValueError('Closer update requires the centered -Z hinge door')
+    report = json.loads(metadata_path.read_text())
+    release = float(report['release_cycle_s'])
+    if 'provenance' in clip:
+        embedded = json.loads(str(clip['provenance'].item()))
+        if not math.isclose(float(embedded['release_cycle_s']), release, abs_tol=1e-9):
+            raise ValueError('Sidecar and embedded release times differ')
+    times = np.arange(len(clip['door_angle'])) / float(clip['fps'])
+    before = times <= release
+    if not 0 < release < times[-1] or before.sum() < 3:
+        raise ValueError('Source needs an interior release time and a held-open prefix')
+    initial_angle = float(clip['door_angle'][before][-1])
+    if not np.allclose(clip['door_angle'][before][-3:], initial_angle, atol=1e-10, rtol=0):
+        raise ValueError('This return update requires a door held at rest before release')
+
+    task = json.loads(Path(config).read_text())['task'] if config is not None else {}
+    if config is not None and 'closer_cfg' not in task:
+        raise ValueError('Training config must explicitly select closer_cfg.enabled=true')
+    closer = DoorCloserCfg(**task.get('closer_cfg', {'enabled': True}))
+    if not closer.enabled:
+        raise ValueError('Reference update requires closer_cfg.enabled=true')
+    mass = float(task.get('door_mass', 8.))
+    opening = float(task.get('door_damping', 5.))
+    friction = float(task.get('door_friction', .5))
+    door_mu = float(task.get('robot_door_friction', .7))
+    if (not all(math.isfinite(x) for x in (mass, opening, friction, door_mu))
+            or mass <= 0 or opening <= 0 or not 0 <= friction < closer.hold_torque or door_mu < 0):
+        raise ValueError('Invalid nominal mass, damping, friction or closing-force margin')
+    width, thickness = 2*clip['door_panel_half_size'][1], 2*clip['door_panel_half_size'][0]
+    inertia = mass*(width**2/3 + thickness**2/12)
+    peak = closer.hold_torque*closer.peak_ratio
+    eta = max(closer.damping_ratio, math.sqrt(inertia/(2*closer.energy_limit)))
+    closing = max(opening, eta*peak)
+    nominal = dict(mass_kg=mass, hold_torque_Nm=closer.hold_torque, peak_torque_Nm=peak,
+                   release_angle_rad=closer.release_angle, opening_damping_Nm_s_rad=opening,
+                   closing_damping_Nm_s_rad=closing, hinge_friction_Nm=friction,
+                   robot_door_friction=door_mu, hinge_inertia_kg_m2=float(inertia))
+
+    tree = ET.parse(xml, parser=ET.XMLParser(target=ET.TreeBuilder(insert_comments=True)))
+    joint = tree.find('.//joint[@name="door_hinge"]')
+    panel = tree.find('.//geom[@name="door_panel"]')
+    joint.attrib.update(stiffness='0', springref='0', damping=str(opening), frictionloss=str(friction))
+    panel.attrib.update(mass=str(mass), friction=f'{door_mu} 0.005 0.0001')
+    custom = tree.find('custom')
+    if custom is None:
+        custom = ET.SubElement(tree.getroot(), 'custom')
+    for item in list(custom):
+        if item.get('name') in ('door_dynamics', 'near_closed_closer'):
+            custom.remove(item)
+    ET.SubElement(custom, 'text', name='door_dynamics',
+                  data='open-door-g1-near-closed-v1; requires SuperMimic closer callback; numeric values: hold peak release_rad b_open b_close')
+    ET.SubElement(custom, 'numeric', name='near_closed_closer',
+                  data=' '.join(map(str, (closer.hold_torque, peak, closer.release_angle, opening, closing))))
+    ET.indent(tree, space='  ')
+    xml_text = ET.tostring(tree.getroot(), encoding='unicode') + '\n'
+    model = mujoco.MjModel.from_xml_string(xml_text)
+    model.opt.timestep = integration_dt
+    model.opt.integrator = mujoco.mjtIntegrator.mjINT_IMPLICITFAST
+    data = mujoco.MjData(model)
+    qadr, dof = int(model.joint('door_hinge').qposadr[0]), int(model.joint('door_hinge').dofadr[0])
+    data.qpos[qadr] = initial_angle
+    passive, raw, first_closed = [initial_angle], [initial_angle], None
+    for step in range(1, int(np.ceil((times[-1]-release)/integration_dt))+2):
+        theta, omega = float(data.qpos[qadr]), float(data.qvel[dof])
+        model.dof_damping[dof] = opening if omega >= 0 else closing
+        data.qfrc_applied[dof] = -(closer.hold_torque + (peak-closer.hold_torque)*math.exp(
+            -math.log(10)*(max(theta, 0)/closer.release_angle)**2))
+        mujoco.mj_step(model, data)
+        angle = float(data.qpos[qadr])
+        raw.append(angle)
+        passive.append(max(angle, 0.))
+        if first_closed is None and angle <= 0:
+            first_closed = step*integration_dt
+    if first_closed is None or not np.isfinite(raw).all():
+        raise ValueError('Nominal passive return must close within the remaining reference')
+    angle = clip['door_angle'].copy()
+    angle[~before] = np.interp(times[~before]-release, np.arange(len(passive))*integration_dt, passive)
+    clip['door_angle'] = angle
+    closed_frames = np.flatnonzero((times > release) & (angle <= 1e-5))
+    if not len(closed_frames):
+        raise ValueError('Nominal door does not close by the last recorded frame')
+    if 'door_angular_velocity' in clip:
+        velocity = clip['door_angular_velocity'].copy()
+        velocity[~before] = np.gradient(angle, 1/float(clip['fps']))[~before]
+        clip['door_angular_velocity'] = velocity
+    report.update(recipe='kimodo_back_door_cycle_near_closed',
+        source_reference=str(source.resolve()), source_reference_sha256=sha256(source),
+        source_xml_sha256=sha256(xml), source_metadata_sha256=sha256(metadata_path),
+        original_closing_cycle_s=report['closing_cycle_s'],
+        closing_cycle_s=release+first_closed,
+        closing_suffix_s=report['release_suffix_s']+first_closed,
+        door_dynamics_schema='open-door-g1-near-closed-v1', door_closer_nominal=nominal,
+        passive_return=dict(integration_dt_s=integration_dt, integrator='implicitfast',
+            release_angle_rad=initial_angle, release_velocity_rad_s=0.,
+            time_to_closed_s=first_closed, first_changed_source_frame=int(np.flatnonzero(~before)[0]),
+            first_closed_source_frame=int(closed_frames[0]),
+            raw_minimum_angle_rad=min(raw), negative_soft_stop_angles_clamped_to_zero=True,
+            robot_arrays_preserved=True, runtime_callback_required=True),
+        script_sha256=sha256(__file__), mujoco_version=mujoco.__version__)
+    if config is not None:
+        report.update(training_config=str(Path(config).resolve()), training_config_sha256=sha256(config))
+    clip['door_dynamics_schema'] = np.asarray(report['door_dynamics_schema'])
+    clip['door_angle_source'] = np.asarray('Preserved push; passive nominal near-closed closer return after original rear-patch departure')
+    clip['provenance'] = np.asarray(json.dumps(report, sort_keys=True))
+    validate_motion(clip)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.with_suffix('.xml').write_text(xml_text)
+    validate_door_asset(clip, output.with_suffix('.xml'))
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=output.parent, suffix='.npz', delete=False) as stream:
+            temporary = Path(stream.name)
+            np.savez_compressed(stream, **clip)
+        os.replace(temporary, output)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    output.with_suffix('.json').write_text(json.dumps(report, indent=2) + '\n')
+    print(json.dumps(dict(output=str(output), release_cycle_s=release,
+                         closing_cycle_s=report['closing_cycle_s'], nominal=nominal), indent=2))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -995,6 +1148,12 @@ def main():
     assembly.add_argument('--suffix-native', type=Path, required=True)
     assembly.add_argument('--back-motion', type=Path, default=DEFAULT_BACK)
     assembly.add_argument('--overwrite', action='store_true')
+    closer = commands.add_parser('update-closer', help='Replace only the passive return with the near-closed closer')
+    closer.add_argument('source', type=Path)
+    closer.add_argument('output', type=Path)
+    closer.add_argument('--config', type=Path, help='Training JSON containing nominal door parameters and closer_cfg')
+    closer.add_argument('--integration-dt', type=float, default=.001)
+    closer.add_argument('--overwrite', action='store_true')
     args = parser.parse_args()
     try:
         if args.command == "prepare":
@@ -1007,6 +1166,9 @@ def main():
         elif args.command == 'assemble-cycle':
             assemble_cycle(args.prefix, args.suffix, args.output, args.prefix_native,
                            args.suffix_native, args.back_motion, overwrite=args.overwrite)
+        elif args.command == 'update-closer':
+            update_closer_reference(args.source, args.output, config=args.config,
+                                   integration_dt=args.integration_dt, overwrite=args.overwrite)
         else:
             refine(args.source, args.output, args.native_motion, overwrite=args.overwrite)
     except (ValueError, OSError) as exc:

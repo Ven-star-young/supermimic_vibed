@@ -203,7 +203,22 @@ def _evaluate_door_sweep(native, runner, scenarios, record, clearance_margin_m, 
     physics_names = ("mass", "damping", "hinge_friction", "stiffness", "robot_friction")
     expected_physics = torch.tensor([[item["physics"][name] for name in physics_names]
                                     for item in scenarios], device=device)
-    if not torch.allclose(command.xi[:, [39, 40, 41, 44, 43]], expected_physics, atol=1e-6, rtol=1e-6):
+    actual_physics = command.xi[:, [39, 40, 41, 44, 43]].clone()
+    if command.cfg.closer_cfg.enabled:
+        actual_physics[:, 3] = 0.  # The native linear spring is disabled.
+        closer = command.cfg.closer_cfg
+        requested = torch.tensor([[item["physics"].get(key, getattr(closer, key)) for key in
+                                   ("hold_torque", "peak_ratio", "release_angle", "damping_ratio")]
+                                  for item in scenarios], device=device)
+        hold, ratio, angle, eta = requested.unbind(-1)
+        peak = hold * ratio
+        inertia = command.xi[:, 39] * (command.xi[:, 36].square() / 3 + command.xi[:, 38].square() / 12)
+        closing = torch.maximum(command.xi[:, 40],
+                                torch.maximum(eta, (inertia / (2 * closer.energy_limit)).sqrt()) * peak)
+        expected_closer = torch.stack((peak, hold, angle, closing), -1)
+        if not torch.allclose(command.xi[:, 44:48], expected_closer, atol=1e-6, rtol=1e-6):
+            raise ValueError("Reset closer context does not match the requested scenarios")
+    if not torch.allclose(actual_physics, expected_physics, atol=1e-6, rtol=1e-6):
         raise ValueError("Reset physics context does not match the requested scenarios")
     metadata = motion.door_metadata
     if abs(float(metadata["base_yaw"])) > 1e-6:

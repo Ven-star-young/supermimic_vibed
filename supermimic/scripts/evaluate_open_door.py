@@ -60,6 +60,9 @@ def load_protocol(config):
     teacher_path, reference = resolve(spec["teacher"]), resolve(spec["reference"])
     teacher = torch.load(teacher_path, map_location="cpu", weights_only=False, mmap=True)
     task = teacher["task"]
+    if task.get("dynamics_schema") == "open-door-g1-near-closed-v1":
+        raise ValueError("This five-axis evaluation protocol is for linear doors; near-closed checkpoints "
+                         "need coupled closer scenarios. Use supermimic.scripts.evaluate for nominal evaluation.")
     if (task["name"] not in ("g1_open_door", "g1_open_door_side") or task.get("tactile")
             or task["dimensions"]["observation"] != 102
             or teacher["policy_config"]["history_length"] != 10

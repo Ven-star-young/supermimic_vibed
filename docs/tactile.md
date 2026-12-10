@@ -2,7 +2,11 @@
 
 Sitting、OpenDoor 和 OpenDoorSide 默认注册 `tactile` 传感器，查询 464 个机器人触点到
 当前椅子或门的表面距离，再按原成员关系汇总为 112 通道。混合椅型场景按环境查询各自物体。
-触觉按需读取；默认任务的 Actor、WM、Critic 输入和 checkpoint 维度不变。
+几何距离按需读取，力在每个物理子步结束后采样；默认任务的 Actor、WM、Critic 输入和 checkpoint 维度不变。
+除几何 proximity/counts 外，传感器还从 MuJoCo-Warp 接触约束读取 robot-object
+solver force，并按同一刚性 link（含焊接固定子 link）、距离和法向相似度分配到 464 个 probe。force 结果保留
+为每个 probe 的法向/切向张量，并提供初版 0–255 `force_counts`；旧的几何
+`channel_counts` 字段仍保留，便于对照和旧 checkpoint 回放。
 新增背部开门 expert 实验可显式开启 Actor 触觉，见下文。
 布局来源、区域覆盖、原文件哈希及腕部模型差异见[资产说明](../supermimic/assets/g1/tactile/README.md)。
 
@@ -21,6 +25,13 @@ OpenDoor 的历史模型只查询 `door_panel`，因此旧 DT15 的触觉输入*
 .venv/bin/python tools/play_tactile.py --task open_door
 .venv/bin/python tools/play_tactile.py --task open_door_side
 ```
+
+开门回放可增加 `--door-physics-scale 2`，按
+`(mass, stiffness, damping, hinge_friction) = lambda * (8, 20, 5, 0.5)` 设置门物性。
+界面 **Door physics → Lambda** 可切换1、2、2.5、3，每次从同一参考起点重启。
+显示的参数取自实际环境context；质量和惯量同比缩放，机器人—门摩擦、弹簧参考角、
+policy权重和触觉counts量程保持固定。参数通过评测reset事件更新，保存的checkpoint
+契约保持原样；不能与 `--door-protocol` 同用以覆盖已经冻结的评测场景。
 
 每次运行一个任务，需具备对应模型、动作和碰撞资产。工具加载冻结 Actor，
 在原物理场景中显示机器人、触点及通道热力图。
@@ -58,11 +69,14 @@ OpenDoor 和 OpenDoorSide 分别默认使用 `data/motions/open_door_prepared/` 
 
 | 模式 | 格内数值 |
 | --- | --- |
-| `Counts (0-255)`（默认） | 未标定的合成 counts，固定 0–255 色标 |
+| `Force counts (0-255)`（默认） | 法向压缩力按固定初版量程映射，0–255 |
+| `Counts (0-255)` | 原有几何 counts，固定 0–255 色标 |
 | `Distance (mm)` | 通道成员的最小无符号表面距离 |
 | `Contact` | 几何接触的 0 / 1 |
 
-白框表示接触，青框表示选中通道，灰色及 `--` 表示查询无效。
+白框在力视图表示法向压缩力大于0，在几何视图表示几何接触；青框表示选中通道。
+灰色及 `--` 表示查询无效，或 reset 后尚未取得物理力采样。力视图显示采样时间、
+标定参考及未分配载荷；选择通道可查看该通道和成员 probe 的法向力、切向力模长与 counts。
 `Channel inspection → Show raw channel IDs` 将格内标签改为原始帧编号，颜色仍显示所选输出；
 `Highlight channel` 高亮机器人上对应的成员点。`Show 464 points` 控制全体点标记，
 标记仅在显示时沿法向抬高 1 mm，测量位置不变。
@@ -122,6 +136,61 @@ G1TactileSensorCfg(
 仅闭合且绕序一致的网格提供可靠符号，负值表示内部、正值表示外部；plane 仅提供无符号距离。
 这些几何观测与 MuJoCo 求解器接触力不同。
 
+## 接触力分配与初版标定
+
+在 `scene.update(dt>0)` 中立即读取刚完成的 MuJoCo-Warp 求解结果，保存最后一个
+物理子步的力，而非控制周期平均值。默认物理200 Hz、控制50 Hz，因此每个控制帧
+看到最后一个5 ms区间的采样；短于控制周期的峰值可能不会出现在策略采样帧。
+几何查询仍使用读取时的姿态，力另保存 `force_point_positions_w`、`force_point_normals_w`
+和区间结束时刻 `force_sample_time_s`，避免将后续 `forward()` 的姿态与旧力混用。
+
+每个活动接触约束读取6D wrench，本阶段只使用前三维力；先按 geom 顺序转为作用于G1的
+世界系反作用力。仅选择指定的 robot–object 接触。若目标是 Sitting 的 visual mesh，
+力来源改为该物体同一刚体上的 collision geoms；门板及墙面这种显式可碰撞目标只读取
+选定 geom，实际列表记录在 `force_response.collision_target_geoms`。
+
+对同一刚性 link（`body_weldid`，包含固定子 link）上的 probe，采用距离 Gaussian
+乘外法向一致性，默认 sigma=20 mm、截止半径50 mm。每个 contact 的候选权重归一化后
+分配反作用力；通道再对成员力求和，**不按成员数平均、不用max**。这样改变采样点数
+不会复制或放大一个接触的合力。此分配是离散接触到皮肤的空间近似，不是连续真实压力场，
+也不保证移到 probe 位置后的力矩守恒。
+
+没有附近、朝向匹配的 probe 或接触部位未铺皮肤时，载荷留在 `unassigned_force_w` 和
+`unassigned_normal_force_N`，不向远处或反面 probe 强行分配。
+`sum(point_force_w) + unassigned_force_w` 应等于该环境所选接触作用于机器人的总力。
+未分配法向标量按原接触法向求和，可发现合力互相抵消后仍存在的大载荷。
+
+每个 probe 的世界系合力再按自身外法向 `n` 分解：
+
+```text
+Fn = -dot(F, n)       # 正值表示压缩；保留有符号投影用于诊断
+Ft = F + Fn * n       # 切向向量，与 n 正交
+F = -Fn * n + Ft
+```
+
+法向为负可能来自分配到倾斜 probe 的切向力投影，不能自动解释为真实皮肤在受拉。
+通道法向值为各成员的标量和；曲面上成员法向不同，通道切向合力不代表一个统一切平面。
+
+初版实机格式输出只映射法向压缩信号，切向力单独记录；不未经标定把剪切混入压力counts：
+
+```text
+F_ref = calibration_ground_friction * robot_mass_kg * norm(model.opt.gravity)
+point_force_counts   = round_even(255 * clip(max(point_Fn, 0) / F_ref, 0, 1))
+channel_force_counts = round_even(255 * clip(max(sum(member_Fn), 0) / F_ref, 0, 1))
+```
+
+质量由编译后的 G1 body mass 求和，重力从实际模型读取；`calibration_ground_friction`
+默认为名义地面摩擦参考1.0。当前模型约33.341 kg，g=9.81，对应327.077 N满量程，
+即每count约1.283 N。所有通道使用同一量程，不除以112、不根据当前活动通道数缩放。
+这是静态水平推门时地面牵引力尺度的初始选择，不是每个probe的最大承载能力或硬件标定；
+动态冲击和其它支撑条件可以超出该尺度。原始N值不截断，只有byte输出在255饱和。
+标定在初始化后固定，不随每次物性随机化重标；修改参考摩擦需重建传感器。
+公式、几何目标、空间核和参考量均保存在 `metadata["force_response"]`。
+
+本阶段提供原生仿真的 probe/channel 力记录与查看器，**旧策略及DAgger仍读取几何
+`channel_counts`**。新力输出为 `channel_force_counts`。`DoorTactile` 仍为门板几何可微模型；
+本次没有将真实物理力与旧想象几何counts混成同一训练输入，也未启动重训。
+
 默认感应范围 `contact_distance_m=0.004`。`near_surface` 为无符号距离不超过范围，
 `inside_object` 为可靠判定的内部点，`geometric_contact` 为两者逻辑或。
 因此深内部点在距离视图中可能为冷色，但仍带接触白框。
@@ -131,7 +200,7 @@ G1TactileSensorCfg(
 开放网格的符号无效不代表点位于物体外部。未命中或禁用网格输出无符号距离 `inf`、
 有符号距离 `NaN`、`valid=False`、`nearest_face=-1`；符号无效的通道有符号距离也为 `NaN`。
 
-## 合成 counts
+## 原有几何 counts
 
 符号有效时取 `d = signed_distance_m`，否则取无符号 `surface_distance_m`，距离单位为米：
 
@@ -177,7 +246,16 @@ tactile_cfg.counts_exponent = 1.0
 sensor = env.scene["tactile"]
 data = sensor.data
 valid_contact = data.channel_geometric_contact & data.channel_valid  # [num_envs, 112]
-counts = data.channel_counts  # [num_envs, 112]，uint8，需配合 channel_valid
+counts = data.channel_counts  # 原几何读数，供旧 checkpoint
+force_counts = data.channel_force_counts  # [num_envs,112]，uint8，初版测力映射
+force_valid = data.force_sample_valid      # [num_envs]，reset后下一物理步才有效
+normal_N = data.point_normal_force_N       # [num_envs,464]，压缩为正
+tangent_N = data.point_tangential_force_w   # [num_envs,464,3]，世界系
+# 保存跨步记录需 clone；字段是复用缓冲。
+record = {name: getattr(data, name).clone() for name in (
+    "force_sample_time_s", "force_sample_valid", "force_point_positions_w", "force_point_normals_w",
+    "point_force_w", "point_normal_force_N", "point_tangential_force_w", "point_force_counts",
+    "channel_force_counts", "unassigned_force_w", "unassigned_normal_force_N")}
 ```
 
 | 字段 | 每环境形状 | 含义 |
@@ -193,6 +271,17 @@ counts = data.channel_counts  # [num_envs, 112]，uint8，需配合 channel_vali
 | `channel_geometric_contact`, `channel_contact_point_count` | `[112]` | 接触判定／接触成员数 |
 | `point_counts`, `channel_counts` | `[464]`, `[112]` | 0–255 合成响应，uint8；无效时填 0 |
 | `compression_depth_m` | `[464]` | counts 映射的有效深度，米；无效时填 0 |
+| `point_force_w` | `[464,3]` | 分配到每个 probe 的 solver force，世界系，N |
+| `point_normal_force_N` | `[464]` | 按 probe 法向分解的 solver force，N |
+| `point_tangential_force_w` | `[464,3]` | 每个 probe 的切向 solver force，世界系，N |
+| `point_force_counts` | `[464]` | solver force 的初版 0–255 映射 |
+| `channel_force_w` | `[112,3]` | 成员 probe force 求和，世界系，N |
+| `channel_normal_force_N` | `[112]` | 成员 probe 法向力求和，N |
+| `channel_tangential_force_w` | `[112,3]` | 成员 probe 切向力求和，世界系，N |
+| `channel_force_counts` | `[112]` | channel force 的初版 0–255 映射 |
+| `force_sample_valid`, `force_sample_time_s` | 标量 | 是否已采到物理步、该区间结束的仿真时间 |
+| `force_point_positions_w`, `force_point_normals_w` | `[464,3]` | 与保存力同时刻的 probe 位置和外法向 |
+| `unassigned_force_w`, `unassigned_normal_force_N` | `[3]`, 标量 | 未被皮肤覆盖的所选接触载荷；向量合力及原接触法向力总量 |
 | `point_target_geom_id` | `[464]` | 获胜表面的全局 MuJoCo geom id；无有效目标为 −1 |
 
 ## 后续 DAgger 重训的传感器范围
@@ -251,7 +340,10 @@ Actor每帧输入为原102维状态＋112维counts＋112维validity，共326维�
 
 ## 更新与缓存
 
-`scene.update(dt)` 和 `scene.reset(...)` 使缓存失效，下次读取 `.data` 才重新计算。
+`scene.update(dt)` 和 `scene.reset(...)` 使几何缓存失效，下次读取 `.data` 才重新计算几何。
+力采样独立在每个 `scene.update(dt>0)` 中完成；`.data` 和 `sensor.update(0)` 不重新解算力。
+`scene.reset(env_ids)` 只清空指定环境的力并令 `force_sample_valid=False`；下一次物理步恢复有效。
+直接调用 `sim.step()` 的脚本须紧跟 `scene.update(physics_dt)`，再调用任何 `sim.forward()`。
 初始化仍会准备几何和 BVH。查询复用输出缓冲，保存跨步历史须对张量 `.clone()`。
 直接修改机器人或物体 pose 后，先更新 FK，再使传感器缓存失效：
 
@@ -261,4 +353,6 @@ sensor.update(0.0)
 data = sensor.data
 ```
 
-仅修改 counts 参数时调用 `sensor.update(0.0)` 即可；查看器已在主线程处理参数更新与缓存失效。
+上面的手动pose变更只刷新几何；力仍指向保存的旧时刻，若是瞬移应先 `sensor.reset(env_ids)`
+清空旧力，再走下一物理步。仅修改几何 counts 参数时调用 `sensor.update(0.0)` 即可；
+查看器已在主线程处理参数更新与缓存失效，力视图不使用几何满深度和指数控件。

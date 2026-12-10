@@ -212,6 +212,11 @@ class SuperMimicRunner:
             self.prepare_collection()
         env = self.replay_env
         for _ in range(num_steps):
+            if "reset_samples" in stats:
+                fresh = env.ep_step == 0
+                stats["reset_samples"].append(fresh.sum())
+                for name in ("reset_resample_count", "reset_clean_fallback", "reset_penetration_m"):
+                    stats[name].append((env.command.metrics[name] * fresh).sum())
             observations = self.env.get_observations()
             history = observations["policy_history"].reshape(env.N, self.history_length, self.dims.observation)
             goal = observations["goal"]
@@ -456,13 +461,16 @@ class SuperMimicRunner:
                 self.opt_v.step()
         return loss
 
-    @staticmethod
-    def _new_stats():
+    def _new_stats(self):
         names = ("wm_loss", "wm_err8", "pi_loss", "v_loss", "imag_rew", "pi_gradnorm", "imag_survival",
                  "pi_mbrl_loss", "pi_kl", "pi_kl_loss", "pi_teacher_mse", "pi_teacher_loss",
                  "pi_mbrl_gradnorm", "pi_teacher_gradnorm", "pi_teacher_gradcos", "pi_grad_diagnostic",
                  "actor_updated", "sim_rew", "sim_invalid", "ep_len", "ep_ret_norm",
                  "terminated", "done")
+        metrics = self.env.unwrapped.command_manager.get_term("motion").metrics
+        reset_names = ("reset_resample_count", "reset_clean_fallback", "reset_penetration_m")
+        if all(name in metrics for name in reset_names):
+            names += ("reset_samples", *reset_names)
         return {name: [] for name in names}
 
     def learn(self, num_learning_iterations, init_at_random_ep_len=False):
@@ -847,7 +855,9 @@ class SuperMimicRunner:
             totals = torch.tensor([[sum(float(v) for v in stats[k]), len(stats[k])] for k in keys],
                                   device=self.device, dtype=torch.float64)
             torch.distributed.all_reduce(totals)
-            stats = {k: ([float(totals[i, 0])] if k in ("terminated", "done") else
+            summed = {"terminated", "done", "reset_samples", "reset_resample_count",
+                      "reset_clean_fallback", "reset_penetration_m"}
+            stats = {k: ([float(totals[i, 0])] if k in summed else
                          [float(totals[i, 0] / totals[i, 1].clamp_min(1))]) for i, k in enumerate(keys)}
             timing = torch.tensor([self.wall_time, 1 / max(rate, 1e-12)], device=self.device)
             torch.distributed.all_reduce(timing, op=torch.distributed.ReduceOp.MAX)
@@ -857,6 +867,11 @@ class SuperMimicRunner:
             wall_time = float(timing[0])
         else:
             wall_time = self.wall_time
+        if "reset_samples" in stats:
+            count = sum(float(value) for value in stats["reset_samples"])
+            for name in ("reset_resample_count", "reset_clean_fallback", "reset_penetration_m"):
+                stats[name] = [sum(float(value) for value in stats[name]) / max(count, 1)]
+            stats["reset_samples"] = [count]
         mean = lambda values: sum(float(value) for value in values) / max(len(values), 1)
         row = {"iteration": self.current_learning_iteration, "wall_h": wall_time / 3600,
                "sim_steps": self.sim_steps}

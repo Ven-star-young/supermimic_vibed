@@ -187,6 +187,22 @@ per environment/reset. Inertia scales with mass; native model and Replay context
 together. Play/eval use nominal8kg/5/0.5/20/0.7; spring reference stays−0.1rad and geometry
 is unchanged. `door_randomization_cfg.enabled=False` uses nominal physics in training too.
 
+Near-closed OpenDoor is opt-in through `closer_cfg.enabled`, with the same state73,
+Actor102 and goal750. Its context48 replaces linear stiffness/springref with
+peak torque, holding torque, release angle and closing damping; WM input154 and
+Critic input957 include the realized physics. A Warp passive callback supplies
+the angle-dependent torque and native implicit direction-dependent damping at
+each physics substep/forward. Coupled reset sampling derives peak=hold*ratio and
+closing damping from peak, an eta draw and a free-return energy bound; the native
+linear spring is zero. Schema3 records closer and reset contracts, while schema2
+and the legacy linear model remain unchanged. Do not transfer WMs across these modes.
+The near-closed Kimodo reference has the same robot/push trajectories and release
+time16.787757s, but closes at18.687757s; its NPZ dynamics marker must match the model.
+The new wide-DR config enables larger reset noise by default. Robot-world penetration
+above1cm is rejected with bounded resampling and a logged clean-reference fallback.
+The original five-axis sweep and linear physics-scale viewer control reject this
+model; nominal evaluation and explicit coupled scenarios use the restored schema3.
+
 OpenDoorSide is a separate task (g1_open_door_side), with its own registration,
 reward config, experiment directory and checkpoint semantics. It reuses OpenDoor
 state/dynamics/models/DR/RSI. Allowed contact is the right torso patch plus right

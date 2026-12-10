@@ -13,7 +13,7 @@ from ...tactile import G1TactileSensorCfg
 from ..g1_tracking.env_cfgs import make_env_cfg as make_tracking_env_cfg
 from .assets import DEFAULT_MOTION_DIR, configure_scene, make_door_spec
 from .commands import DoorCommandCfg
-from .events import randomize_door_physics
+from .events import install_door_closer, randomize_door_physics
 
 
 @dataclass(kw_only=True)
@@ -40,7 +40,9 @@ class DoorEnvCfg(ManagerBasedRlEnvCfg):
                 sensor.contact_distance_m = command.tactile_contact_distance_m
                 sensor.counts_full_scale_depth_m = command.tactile_counts_full_scale_depth_m
                 sensor.counts_exponent = command.tactile_counts_exponent
-        self.events = {**self.events, "door_physics": EventTermCfg(func=randomize_door_physics, mode="reset")}
+        self.events = {**self.events,
+                       "door_physics": EventTermCfg(func=randomize_door_physics, mode="reset"),
+                       "door_closer": EventTermCfg(func=install_door_closer, mode="startup")}
 
 
 def make_env_cfg(play=False):

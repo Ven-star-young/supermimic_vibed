@@ -42,7 +42,7 @@ class OpenDoorTask(TrackingTask):
         return WorldModel(dynamics=self.dynamics)
 
     def make_critic(self, goal_frames):
-        return Critic(goal_frames)
+        return Critic(goal_frames, feature_dim=self.dimensions.critic_features)
 
     def make_teacher_policy(self, metadata, history_length, goal_frames):
         """Build the full-state teacher for a student with the same tactile mapping."""
@@ -66,6 +66,7 @@ class OpenDoorTask(TrackingTask):
                           student_frame[..., 93:]), dim=-1)
 
     def checkpoint_metadata(self):
+        command = self.env_cfg.commands["motion"]
         metadata = {
             "name": self.name, "schema_version": 2,
             "dynamics_schema": "open-door-g1-hinge-v1",
@@ -88,6 +89,19 @@ class OpenDoorTask(TrackingTask):
             "observation": asdict(self.mdp.observation_cfg),
             "termination": asdict(self.mdp.termination_cfg),
         }
+        if self.dynamics.near_closed:
+            metadata.update(
+                schema_version=3, dynamics_schema="open-door-g1-near-closed-v1",
+                context=("robot33,hinge_xyz3,door_dims3,mass,opening_damping,hinge_friction,"
+                         "ground_friction,robot_door_friction,peak_torque,hold_torque,"
+                         "release_angle,closing_damping"),
+                door_closer=asdict(command.closer_cfg),
+                training_reset=dict(
+                    reset_noise=command.reset_noise, reset_cfg=asdict(command.reset_cfg),
+                    physical_cfg=asdict(command.physical_cfg),
+                    reset_max_penetration=command.reset_max_penetration,
+                    reset_attempts=command.reset_attempts),
+            )
         if self.mdp.proprio_only:
             metadata["actor_observation_mode"] = "proprio"
             metadata["actor_observation"] = "robot93"
@@ -95,10 +109,12 @@ class OpenDoorTask(TrackingTask):
             metadata["tactile"] = self.mdp.tactile.metadata
             metadata["actor_observation"] += ",tactile_counts112,tactile_valid112"
             metadata["model"]["tactile_latent"] = 64
-        return metadata
+        # Schema 3 has additional nested parameter/reset tuples. Keep its saved
+        # representation stable through both torch checkpoints and JSON reports.
+        return json.loads(json.dumps(metadata)) if self.dynamics.near_closed else metadata
 
     def validate_checkpoint(self, checkpoint):
-        from .events import DoorRandomizationCfg
+        from .events import DoorCloserCfg, DoorRandomizationCfg
 
         metadata = checkpoint.get("task")
         if metadata and "door_randomization" in metadata:
@@ -114,6 +130,18 @@ class OpenDoorTask(TrackingTask):
             checkpoint = {**checkpoint, "task": {
                 **metadata, "door_randomization": asdict(randomization),
             }}
+        if metadata and metadata.get("schema_version") == 3:
+            try:
+                values = metadata["door_closer"]
+                if set(values) != set(asdict(self.env_cfg.commands["motion"].closer_cfg)):
+                    raise ValueError("Door closer fields do not match the task schema")
+                closer = DoorCloserCfg(**values)
+                if not closer.enabled:
+                    raise ValueError("Schema 3 requires the near-closed door model")
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError("Invalid near-closed door checkpoint") from exc
+            checkpoint = {**checkpoint, "task": json.loads(json.dumps({
+                **checkpoint["task"], "door_closer": asdict(closer)}))}
         super().validate_checkpoint(checkpoint)
 
     def validate_world_model_checkpoint(self, checkpoint):
@@ -121,8 +149,8 @@ class OpenDoorTask(TrackingTask):
         metadata = checkpoint.get("task")
         if (not isinstance(metadata, dict)
                 or metadata.get("name") not in ("g1_open_door", "g1_open_door_side")
-                or metadata.get("schema_version") != 2):
-            raise ValueError("World-model initialization requires an OpenDoor schema-2 checkpoint")
+                or metadata.get("schema_version") not in (2, 3)):
+            raise ValueError("World-model initialization requires an OpenDoor schema-2/3 checkpoint")
 
         def contract(values):
             # Rewards, reference motions and Actor/Critic definitions do not enter
@@ -166,6 +194,8 @@ class OpenDoorTask(TrackingTask):
             self.validate_world_model_checkpoint({"task": source})
             fields = ("name", "door_physics", "door_randomization", "door_reward", "robot_reward",
                       "observation", "termination", "actor_goal")
+            if self.dynamics.near_closed:
+                fields += ("door_closer", "training_reset")
             if any(canonical(source.get(key)) != canonical(current[key]) for key in fields):
                 raise ValueError(f"{label} checkpoint task, physics, reward or observation contract differs")
             if source["dimensions"].get("critic_features") != self.dimensions.critic_features:
@@ -196,7 +226,15 @@ def build_task(motion_dir=None, *, device="cuda:0", play=False, motion=None, kin
     kin = G1Kinematics(device) if kin is None else kin
     if motion is None:
         selected = replace(command, motion_dir=motion_dir) if motion_dir is not None else command
-        motion = DoorMotionLib(task_cls.select_motion_files(selected), kin, device)
+        files = task_cls.select_motion_files(selected)
+        expected_dynamics = ("open-door-g1-near-closed-v1" if selected.closer_cfg.enabled
+                             else "open-door-g1-hinge-v1")
+        for path in files:
+            marker = load_motion(path).get("door_dynamics_schema")
+            if (selected.closer_cfg.enabled or marker is not None) and (
+                    marker is None or marker.shape != () or marker.item() != expected_dynamics):
+                raise ValueError(f"{path}: reference door_dynamics_schema must be {expected_dynamics}")
+        motion = DoorMotionLib(files, kin, device)
     joints = cfg.scene.entities["robot"].init_state.joint_pos
     defaults = []
     for name in G1_JOINT_NAMES:
@@ -206,7 +244,8 @@ def build_task(motion_dir=None, *, device="cuda:0", play=False, motion=None, kin
                 value = position
         defaults.append(value)
     metadata = motion.door_metadata
-    dynamics = DoorDynamics(float(metadata["base_yaw"]), float(metadata["joint_axis"][2]))
+    dynamics = DoorDynamics(float(metadata["base_yaw"]), float(metadata["joint_axis"][2]),
+                            near_closed=command.closer_cfg.enabled)
     geometry = task_cls.geometry_cls(kin, metadata, device)
     tactile = None
     if command.use_tactile:

@@ -61,7 +61,7 @@ class DoorMDP(MDP):
 
     @property
     def critic_feature_dim(self):
-        return super().critic_feature_dim + 9 + 2 + 10
+        return super().critic_feature_dim + 9 + 2 + (self.dynamics.context_dim - 36)
 
     @property
     def max_step_reward(self):
@@ -108,7 +108,7 @@ class DoorMDP(MDP):
         robot = super().critic_features(S[:6], f, xi[..., :33])
         ref_theta, ref_omega = self.motion.door_ref_state(f)
         error = torch.stack((ref_theta - S[6].squeeze(-1), ref_omega - S[7].squeeze(-1)), -1)
-        return torch.cat((robot, self.dynamics.door_features(S, xi), error, xi[..., 36:46]), -1)
+        return torch.cat((robot, self.dynamics.door_features(S, xi), error, xi[..., 36:]), -1)
 
     def _door_margins(self, S):
         c = self.door_reward_cfg
